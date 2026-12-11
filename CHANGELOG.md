@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- Image checker now reads `srcset` and `<picture>`/`<source>`: a WebP/AVIF source counts as modern format, a srcset-only `<img>` is sampled by its largest candidate instead of the page URL, and an empty `src` no longer resolves to the page itself (2026-12-11).
 - BotView now recognises canonical links whose `rel` is a multi-value token list (`rel="alternate canonical"`) or capitalised (`rel="Canonical"`); previously only an exact `rel="canonical"` was detected and such pages wrongly lost the 6-point Canonical URL check (2026-12-09).
 - Sample audit report checker count corrected from 13 to 18 (#140) (2026-12-09).
 - Skills docs no longer claim 13 checker tools; the suite has 18 analyzers (#138, fixes #136) (2026-12-08).
