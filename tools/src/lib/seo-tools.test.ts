@@ -11,6 +11,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   assertSafeUrl,
+  collectImages,
   collectLinks,
   isPrivateIp,
   normalizeUrl,
@@ -195,6 +196,53 @@ describe("collectLinks", () => {
       links.map((l) => l.href),
       [`${ORIGIN}/dir/sibling`, `${ORIGIN}/up`],
     );
+  });
+});
+
+describe("collectImages — srcset and <picture>", () => {
+  it("counts a <picture> WebP <source> as modern format", () => {
+    const html = `<picture>
+      <source type="image/webp" srcset="/hero.webp">
+      <img src="/hero.jpg" alt="Hero" width="800" height="450">
+    </picture>`;
+    const images = collectImages(html, `${ORIGIN}/`);
+    assert.equal(images.length, 1);
+    assert.equal(images[0].format, "webp");
+    assert.equal(images[0].src, `${ORIGIN}/hero.jpg`);
+    assert.equal(images[0].alt, "Hero");
+    assert.equal(images[0].hasDims, true);
+  });
+
+  it("counts an AVIF <source type> even without a file extension", () => {
+    const html = `<picture><source type="image/avif" srcset="/hero">
+      <img src="/hero.png" alt="Hero"></picture>`;
+    assert.equal(collectImages(html, `${ORIGIN}/`)[0].format, "avif");
+  });
+
+  it("uses the largest srcset candidate when <img> has no src", () => {
+    const html = `<img srcset="/hero-400.webp 400w, /hero-800.webp 800w" alt="Hero">`;
+    const images = collectImages(html, `${ORIGIN}/page`);
+    assert.equal(images.length, 1);
+    assert.equal(images[0].src, `${ORIGIN}/hero-800.webp`);
+    assert.notEqual(images[0].src, `${ORIGIN}/page`);
+    assert.equal(images[0].format, "webp");
+  });
+
+  it("never resolves an empty src to the page URL", () => {
+    const images = collectImages(`<img alt="No source">`, `${ORIGIN}/page`);
+    assert.equal(images.length, 1);
+    assert.equal(images[0].src, "");
+    assert.equal(images[0].format, "unknown");
+  });
+
+  it("keeps plain <img src> behaviour unchanged and in order", () => {
+    const html = `<img src="/a.jpg" alt="A"><picture>
+      <source srcset="/b.avif"><img src="/b.jpg" alt="B"></picture>
+      <img src="/c.png" alt="C" loading="lazy">`;
+    const images = collectImages(html, `${ORIGIN}/`);
+    assert.deepEqual(images.map((i) => i.src), [`${ORIGIN}/a.jpg`, `${ORIGIN}/b.jpg`, `${ORIGIN}/c.png`]);
+    assert.deepEqual(images.map((i) => i.format), ["jpg", "avif", "png"]);
+    assert.equal(images[2].lazy, true);
   });
 });
 

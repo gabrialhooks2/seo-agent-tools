@@ -406,7 +406,7 @@ function getFavicon(html: string): string | null {
   return null;
 }
 
-interface ImgInfo {
+export interface ImgInfo {
   src: string;
   alt: string | null;
   format: string;
@@ -414,21 +414,102 @@ interface ImgInfo {
   hasDims: boolean;
 }
 
-function collectImages(html: string, base: string): ImgInfo[] {
-  const out: ImgInfo[] = [];
-  for (const tag of allTags(html, "img")) {
-    const rawSrc = attr(tag, "src") ?? attr(tag, "data-src") ?? "";
-    let src = rawSrc;
-    try {
-      src = new URL(rawSrc, base).toString();
-    } catch {
-      // keep raw
+function imageFormatOf(url: string): string {
+  const clean = url.split(/[?#]/)[0];
+  const ext = clean.includes(".") ? clean.slice(clean.lastIndexOf(".") + 1).toLowerCase() : "";
+  return ["jpg", "jpeg", "png", "webp", "avif", "svg", "gif", "bmp", "ico"].includes(ext)
+    ? ext
+    : "unknown";
+}
+
+/** Candidate URLs from a srcset attribute, in document order. */
+function srcsetCandidates(srcset: string | null): string[] {
+  if (!srcset) return [];
+  const out: string[] = [];
+  for (const part of srcset.split(",")) {
+    const url = part.trim().split(/\s+/)[0];
+    if (url) out.push(url);
+  }
+  return out;
+}
+
+/**
+ * The largest srcset candidate (by w/x descriptor), or the first when no
+ * descriptor is present. This is the URL sampled for reachability/weight
+ * when an <img> has no src of its own.
+ */
+function bestSrcsetCandidate(srcset: string | null): string | null {
+  if (!srcset) return null;
+  let best: string | null = null;
+  let bestWeight = -1;
+  for (const part of srcset.split(",")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const descriptor = tokens[1] ? tokens[1].match(/^(\d+(?:\.\d+)?)(?:w|x)$/i) : null;
+    const weight = descriptor ? Number(descriptor[1]) : 0;
+    if (weight > bestWeight) {
+      best = tokens[0];
+      bestWeight = weight;
     }
-    const clean = src.split(/[?#]/)[0];
-    const ext = clean.includes(".") ? clean.slice(clean.lastIndexOf(".") + 1).toLowerCase() : "";
-    const format = ["jpg", "jpeg", "png", "webp", "avif", "svg", "gif", "bmp", "ico"].includes(ext)
-      ? ext
-      : "unknown";
+  }
+  return best;
+}
+
+export function collectImages(html: string, base: string): ImgInfo[] {
+  const out: ImgInfo[] = [];
+  // Walk <picture> blocks and standalone <img> tags in document order so a
+  // picture's <source> candidates are credited to the <img> inside it,
+  // while alt/dimensions/lazy keep reading from that <img> as before.
+  const re = /<picture\b[^>]*>[\s\S]*?<\/picture>|<img\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    const block = m[0];
+    const isPicture = /^<picture\b/i.test(block);
+    const tag = isPicture ? allTags(block, "img")[0] : block;
+    if (!tag) continue;
+    const sourceTags = isPicture ? allTags(block, "source") : [];
+    const imgSrcset = attr(tag, "srcset");
+    const sourceCandidates: string[] = [];
+    const typeFormats: string[] = [];
+    for (const sourceTag of sourceTags) {
+      for (const candidate of srcsetCandidates(attr(sourceTag, "srcset"))) {
+        sourceCandidates.push(candidate);
+      }
+      const sourceSrc = attr(sourceTag, "src");
+      if (sourceSrc) sourceCandidates.push(sourceSrc);
+      const type = (attr(sourceTag, "type") ?? "").toLowerCase();
+      if (type === "image/webp") typeFormats.push("webp");
+      else if (type === "image/avif") typeFormats.push("avif");
+    }
+    // An empty/missing src must never resolve to the page URL itself:
+    // fall back to a srcset candidate, and leave src empty when the
+    // markup offers no fetchable URL at all.
+    const rawSrc =
+      attr(tag, "src") ||
+      attr(tag, "data-src") ||
+      bestSrcsetCandidate(imgSrcset) ||
+      sourceCandidates[0] ||
+      "";
+    let src = rawSrc;
+    if (rawSrc) {
+      try {
+        src = new URL(rawSrc, base).toString();
+      } catch {
+        // keep raw
+      }
+    }
+    const offered = [rawSrc, ...srcsetCandidates(imgSrcset), ...sourceCandidates];
+    const offeredFormats = offered.map(imageFormatOf);
+    // If any offered candidate (or a <source type>) is WebP/AVIF, modern
+    // browsers get a modern format even when the fallback <img src> is a
+    // legacy JPEG/PNG. Plain <img src> pages score exactly as before.
+    const modern =
+      typeFormats[0] ?? offeredFormats.find((f) => f === "webp" || f === "avif");
+    let format = imageFormatOf(src);
+    if (modern) format = modern;
+    else if (format === "unknown") {
+      format = offeredFormats.find((f) => f !== "unknown") ?? "unknown";
+    }
     out.push({
       src,
       alt: attr(tag, "alt"),
@@ -1471,7 +1552,7 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
   // used to trust the markup alone, so a 404 image or a 2 MB hero
   // scored exactly like a healthy one. Up to 12 unique http(s) srcs.
   const uniqueSrcs = [...new Set(images.map((i) => i.src))]
-    .filter((s) => /^https?:\/\//i.test(s))
+    .filter((s) => s.length > 0 && s !== page.finalUrl && /^https?:\/\//i.test(s))
     .slice(0, 12);
   if (uniqueSrcs.length > 0) {
     const fetched = await Promise.all(
