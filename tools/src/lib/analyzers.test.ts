@@ -70,6 +70,52 @@ describe("technical analyzer", () => {
     assert.equal(checkStatus(result, "sitemap.xml reachable"), "warn");
     assert.match(result.summary, /technical problems found/);
   });
+
+  it("accepts a relative self-referencing canonical (href='/')", async (t) => {
+    // A relative canonical is valid HTML; before the fix the analyzer
+    // fed the raw href to fetchSafe, which threw on a relative URL and
+    // reported the canonical as unreachable.
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="/">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(result.score, 100);
+    assert.equal(checkStatus(result, "Canonical target valid"), "pass");
+  });
+
+  it("resolves a relative canonical to a live page before checking it", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="/about">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(result.score, 100);
+    assert.equal(checkStatus(result, "Canonical target valid"), "pass");
+    assert.match(
+      result.checks.find((c) => c.label === "Canonical target valid")?.detail ?? "",
+      /https:\/\/example\.com\/about/,
+    );
+  });
+
+  it("still fails a relative canonical that points at a 404", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="/missing">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical target valid"), "fail");
+    assert.match(
+      result.checks.find((c) => c.label === "Canonical target valid")?.detail ?? "",
+      /https:\/\/example\.com\/missing returns HTTP 404/,
+    );
+  });
 });
 
 describe("schema analyzer", () => {

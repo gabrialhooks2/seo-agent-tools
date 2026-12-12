@@ -771,14 +771,25 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   // nothing — a canonical pointing at a 404 or a noindexed page
   // silently discards this page's signals. Fetch and judge it.
   if (canonical) {
-    const canonNorm = canonical.replace(/\/$/, "");
+    // A canonical href is commonly relative ("/about") or
+    // protocol-relative ("//example.com/about"): resolve it against the
+    // fetched page URL before comparing or fetching it, or a perfectly
+    // valid canonical is reported as unreachable.
+    let canonicalUrl: string | null = null;
+    try {
+      canonicalUrl = new URL(canonical, page.finalUrl).toString();
+    } catch {
+      canonicalUrl = null;
+    }
+    const canonicalTarget = canonicalUrl ?? canonical;
+    const canonNorm = canonicalTarget.replace(/\/$/, "");
     const selfNorm = page.finalUrl.replace(/\/$/, "");
     if (canonNorm === selfNorm) {
       checks.push(
         mk("Canonical target valid", "pass", "The canonical is self-referencing — this page declares itself the preferred version.", 2),
       );
     } else {
-      const target = await fetchSafeOrNull(canonical);
+      const target = canonicalUrl ? await fetchSafeOrNull(canonicalUrl) : null;
       const targetNoindex = target
         ? /noindex/i.test(getMeta(target.body, "robots") ?? "") ||
           /noindex/i.test(target.headers.get("x-robots-tag") ?? "")
@@ -788,12 +799,12 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
           "Canonical target valid",
           !target || target.status >= 400 ? "fail" : targetNoindex ? "fail" : "pass",
           !target
-            ? `Canonical target ${canonical} could not be fetched — the canonical points at an unreachable page, so search engines will likely ignore it.`
+            ? `Canonical target ${canonicalTarget} could not be fetched — the canonical points at an unreachable page, so search engines will likely ignore it.`
             : target.status >= 400
-              ? `Canonical target ${canonical} returns HTTP ${target.status} — canonicalizing to a broken page throws this page's signals away.`
+              ? `Canonical target ${canonicalTarget} returns HTTP ${target.status} — canonicalizing to a broken page throws this page's signals away.`
               : targetNoindex
-                ? `Canonical target ${canonical} is itself noindexed — the chain leads nowhere indexable.`
-                : `Canonical target ${canonical} returns HTTP ${target.status} and is indexable.`,
+                ? `Canonical target ${canonicalTarget} is itself noindexed — the chain leads nowhere indexable.`
+                : `Canonical target ${canonicalTarget} returns HTTP ${target.status} and is indexable.`,
           2,
         ),
       );
