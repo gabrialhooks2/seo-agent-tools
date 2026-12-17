@@ -1467,21 +1467,27 @@ function extractLocs(xml: string): string[] {
   // sitemap extensions nest <image:loc>/<video:loc> media URLs inside
   // each <url>, and counting those inflated the URL count and sampled
   // media files as if they were pages.
-  const sitemapPrefixes = new Set<string>();
+  const declaredPrefixes = new Map<string, string>();
   for (const m of xml.matchAll(
     /xmlns:([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g,
   )) {
-    const uri = (m[2] ?? m[3] ?? "").replace(/\/$/, "");
-    if (uri === "http://www.sitemaps.org/schemas/sitemap/0.9" || uri === "https://www.sitemaps.org/schemas/sitemap/0.9") {
-      sitemapPrefixes.add(m[1]);
-    }
+    declaredPrefixes.set(m[1], (m[2] ?? m[3] ?? "").replace(/\/$/, ""));
   }
+  // Known sitemap-extension prefixes are never page URLs, even when a
+  // sloppy sitemap uses them without declaring the namespace; an
+  // undeclared non-extension prefix (<sm:loc> with no xmlns:sm) is
+  // still read leniently, as before.
+  const extensionPrefixes = new Set(["image", "video", "news", "xhtml", "mobile", "pagemap"]);
   const out: string[] = [];
   for (const m of xml.matchAll(
     /<(?:([\w.-]+):)?loc(?:\s(?:[^>"']+|"[^"]*"|'[^']*')*)?>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]*))<\/(?:([\w.-]+):)?loc>/gi,
   )) {
     if ((m[1] ?? "") !== (m[4] ?? "")) continue;
-    if (m[1] && !sitemapPrefixes.has(m[1])) continue;
+    if (m[1]) {
+      const uri = declaredPrefixes.get(m[1]);
+      if (extensionPrefixes.has(m[1].toLowerCase())) continue;
+      if (uri !== undefined && uri !== "http://www.sitemaps.org/schemas/sitemap/0.9" && uri !== "https://www.sitemaps.org/schemas/sitemap/0.9") continue;
+    }
     const url = (m[2] ?? decodeHtmlEntities(m[3] ?? "")).trim();
     if (url) out.push(url);
   }
