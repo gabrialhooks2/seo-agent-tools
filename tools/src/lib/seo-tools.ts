@@ -418,11 +418,38 @@ export function normalizeUrl(input: string): string | null {
   try {
     const parsed = new URL(u);
     if (!/^https?:$/.test(parsed.protocol)) return null;
+    // A URL with user:password@ is refused, never fetched or returned:
+    // fetch() won't take one, and the password used to be echoed back in
+    // the result's url and finalUrl (#218).
+    if (parsed.username || parsed.password) return null;
     return parsed.toString();
   } catch {
     return null;
   }
 }
+
+/** Whether the input, read the way normalizeUrl() reads it, carries a username or password. */
+export function urlHasCredentials(input: string): boolean {
+  let u = input.trim();
+  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  try {
+    const parsed = new URL(u);
+    return parsed.username !== "" || parsed.password !== "";
+  } catch {
+    return /^\s*(?:https?:\/\/)?[^\/?#\s]*@/i.test(input);
+  }
+}
+
+/**
+ * The input with any `user:password@` removed, so an error result can name
+ * the URL without repeating the password. Everything else is kept as typed.
+ */
+export function withoutCredentials(input: string): string {
+  return input.replace(/^(\s*(?:[a-z][a-z0-9+.-]*:\/\/)?)[^\/?#\s]*@/i, "$1");
+}
+
+const CREDENTIALS_ERROR =
+  "Remove the username and password from the URL — this checker only audits public pages, and credentials in a URL are never sent.";
 
 /* ---------------- tiny HTML helpers (no dependencies) ---------------- */
 
@@ -484,18 +511,117 @@ function getMeta(html: string, key: string, byProperty = false): string | null {
   return null;
 }
 
-function getCanonical(html: string): string | null {
-  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
-    const rel = attr(tag, "rel");
-    if (rel && rel.toLowerCase().split(/\s+/).includes("canonical")) return attr(tag, "href");
+// Robots metas a page can be deindexed with: the generic one and the
+// crawler-specific ones for the engines this tool reports on.
+const ROBOTS_META_NAMES: { name: string; engine: string }[] = [
+  { name: "robots", engine: "search engines" },
+  { name: "googlebot", engine: "Google" },
+  { name: "bingbot", engine: "Bing" },
+];
+
+interface RobotsMetaDirective {
+  name: string;
+  engine: string;
+  content: string;
+  noindex: boolean;
+}
+
+/**
+ * The robots, googlebot and bingbot metas the page declares, each marked
+ * `noindex` when its content carries `noindex` or `none` (which means
+ * noindex, nofollow). Only the generic robots meta used to be read, and only
+ * for "noindex", so `content="none"` and `<meta name="googlebot"
+ * content="noindex">` were reported as indexable (#228).
+ */
+function robotsMetaDirectives(html: string): RobotsMetaDirective[] {
+  const found: RobotsMetaDirective[] = [];
+  for (const { name, engine } of ROBOTS_META_NAMES) {
+    const content = getMeta(html, name);
+    if (content === null) continue;
+    const tokens = content.toLowerCase().split(/[\s,]+/);
+    found.push({ name, engine, content, noindex: tokens.includes("noindex") || tokens.includes("none") });
+  }
+  return found;
+}
+
+/** "Robots meta: “none” (noindex, nofollow) — this page asks search engines NOT to index it." */
+function noindexDetail(d: RobotsMetaDirective): string {
+  const label = d.name === "robots" ? "Robots meta" : `${d.name} meta`;
+  const none = d.content.toLowerCase().split(/[\s,]+/).includes("none") ? " (“none” means noindex, nofollow)" : "";
+  return `${label}: “${d.content}”${none} — this page asks ${d.engine} NOT to index it.`;
+}
+
+/**
+ * The character encoding the page declares in its markup: `<meta charset>`
+ * first, else `<meta http-equiv="Content-Type" content="…; charset=…">`.
+ * Both checkers asked getMeta() for `name="content-type"`, which the standard
+ * http-equiv form never has, and scanned raw HTML for `<meta charset>`, so a
+ * commented-out tag counted (#223). Comments and other non-rendered blocks
+ * are skipped here.
+ */
+function declaredCharset(html: string): { charset: string; via: "meta charset" | "http-equiv" } | null {
+  const metas = allTags(stripNonRenderedBlocks(html), "meta").map(tagAttributes);
+  const charsetTag = metas.find((a) => (a.get("charset") ?? "").trim() !== "");
+  if (charsetTag) return { charset: (charsetTag.get("charset") ?? "").trim(), via: "meta charset" };
+  for (const a of metas) {
+    if ((a.get("http-equiv") ?? "").trim().toLowerCase() !== "content-type") continue;
+    const m = (a.get("content") ?? "").match(/charset\s*=\s*["']?([^\s;"']+)/i);
+    if (m) return { charset: m[1], via: "http-equiv" };
   }
   return null;
 }
 
-function getFavicon(html: string): string | null {
-  for (const tag of allTags(html, "link")) {
+/**
+ * A tag's attributes by lowercase name, read one attribute at a time so text
+ * inside a quoted value is never taken for another attribute: attr() would
+ * read the `charset=UTF-8"` inside `content="text/html; charset=UTF-8"` as a
+ * charset attribute. The first occurrence of a name wins, as in HTML.
+ */
+function tagAttributes(tag: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const body = tag.replace(/^<[^\s>\/]+/, "").replace(/\/?>$/, "");
+  for (const m of body.matchAll(/([^\s"'=<>\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+    const name = m[1].toLowerCase();
+    if (!out.has(name)) out.set(name, m[2] ?? m[3] ?? m[4] ?? "");
+  }
+  return out;
+}
+
+/**
+ * Every canonical href declared on the page, in document order, with
+ * empty/whitespace-only hrefs dropped: an empty canonical is not a
+ * canonical, and letting the first (empty) tag win hides a valid one
+ * declared after it. Duplicates are kept so callers can count tags;
+ * use a Set for the distinct values.
+ */
+function getCanonicals(html: string): string[] {
+  const hrefs: string[] = [];
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
     const rel = attr(tag, "rel");
-    if (rel && /icon/i.test(rel)) return attr(tag, "href");
+    if (rel && rel.toLowerCase().split(/\s+/).includes("canonical")) {
+      const href = attr(tag, "href")?.trim();
+      if (href) hrefs.push(href);
+    }
+  }
+  return hrefs;
+}
+
+function getCanonical(html: string): string | null {
+  return getCanonicals(html)[0] ?? null;
+}
+
+/**
+ * The favicon href: the first rendered `<link>` whose rel has the token
+ * `icon` (which covers `shortcut icon`) and a non-empty href. A substring
+ * test let `mask-icon` (Safari's monochrome pinned-tab SVG) or
+ * `apple-touch-icon` alone stand in for a favicon, and the raw-HTML scan
+ * counted a commented-out or `<template>` link (#222).
+ */
+function getFavicon(html: string): string | null {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
+    const rel = (attr(tag, "rel") ?? "").toLowerCase().split(/\s+/);
+    const href = (attr(tag, "href") ?? "").trim();
+    if (rel.includes("icon") && href) return href;
   }
   return null;
 }
@@ -714,6 +840,11 @@ export const ROBOTS_MAX_BYTES = 500 * 1024;
 export function parseRobotsFull(text: string): RobotsParsed {
   const groups: RobotsGroup[] = [];
   const sitemaps: string[] = [];
+  // A UTF-8 BOM (common from Windows editors) would otherwise make
+  // the first key "\ufeffuser-agent" and silently drop the first
+  // group. Strip it up front, before the byte cap, mirroring
+  // BotView's parse_robots().
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   // RFC 9309 §2.5: content past the 500 KiB cap is ignored. Slice by bytes
   // (not code units) so a multi-byte character split by the cap is dropped
   // by the decoder instead of corrupting the parse.
@@ -882,9 +1013,19 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   checks.push(
     mk("Meta description", desc ? "pass" : "fail", desc ? "A meta description is present." : "No meta description found.", 2),
   );
-  const canonical = getCanonical(html);
+  const canonicals = getCanonicals(html);
+  const distinctCanonicals = [...new Set(canonicals)];
+  const canonical = distinctCanonicals[0] ?? null;
   checks.push(
-    mk("Canonical URL", canonical ? "pass" : "warn", canonical ? `Canonical: ${canonical}` : "No canonical link tag — search engines will guess the preferred URL."),
+    mk(
+      "Canonical URL",
+      canonical && distinctCanonicals.length === 1 ? "pass" : "warn",
+      !canonical
+        ? "No canonical link tag — search engines will guess the preferred URL."
+        : distinctCanonicals.length > 1
+          ? `${canonicals.length} canonical link tags declare ${distinctCanonicals.length} different URLs (${distinctCanonicals.join(", ")}) — search engines may ignore conflicting canonicals entirely. Keep exactly one.`
+          : `Canonical: ${canonical}`,
+    ),
   );
   // Canonical target (competitor study): presence alone proves
   // nothing — a canonical pointing at a 404 or a noindexed page
@@ -910,7 +1051,7 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
     } else {
       const target = canonicalUrl ? await fetchSafeOrNull(canonicalUrl) : null;
       const targetNoindex = target
-        ? /noindex/i.test(getMeta(target.body, "robots") ?? "") ||
+        ? robotsMetaDirectives(target.body).some((d) => d.noindex) ||
           /noindex/i.test(target.headers.get("x-robots-tag") ?? "")
         : false;
       // fetchSafe follows redirects, so a canonical that 301s to the
@@ -953,11 +1094,16 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
     ),
   );
   const robotsMeta = (getMeta(html, "robots") ?? "").toLowerCase();
+  const noindexMetas = robotsMetaDirectives(html).filter((d) => d.noindex);
   checks.push(
     mk(
       "Robots meta",
-      /noindex/.test(robotsMeta) ? "fail" : "pass",
-      robotsMeta ? `Robots meta: “${robotsMeta}”${/noindex/.test(robotsMeta) ? " — this page asks search engines NOT to index it." : ""}` : "No robots meta tag — the page is indexable by default.",
+      noindexMetas.length > 0 ? "fail" : "pass",
+      noindexMetas.length > 0
+        ? noindexMetas.map(noindexDetail).join(" ")
+        : robotsMeta
+          ? `Robots meta: “${robotsMeta}”`
+          : "No robots meta tag — the page is indexable by default.",
       2,
     ),
   );
@@ -987,21 +1133,29 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   checks.push(
     mk("Mobile viewport", viewport ? "pass" : "fail", viewport ? `Viewport: ${viewport}` : "No viewport meta tag — the page will render zoomed-out on phones."),
   );
-  const charsetTag = allTags(html, "meta").find((t) => attr(t, "charset") !== null);
-  const httpEquiv = getMeta(html, "content-type");
+  const charset = declaredCharset(html);
   checks.push(
-    mk("Character encoding", charsetTag || httpEquiv ? "pass" : "warn", charsetTag ? `Charset declared: ${attr(charsetTag, "charset")}` : httpEquiv ? "Charset declared via http-equiv." : "No charset declaration found in the HTML."),
+    mk(
+      "Character encoding",
+      charset ? "pass" : "warn",
+      !charset ? "No charset declaration found in the HTML." : charset.via === "meta charset" ? `Charset declared: ${charset.charset}` : `Charset declared via http-equiv: ${charset.charset}`,
+    ),
   );
   const origin = final.origin;
   const [robotsRes, sitemapRes] = await Promise.all([
     fetchSafeOrNull(origin + "/robots.txt", 256 * 1024),
     fetchSafeOrNull(origin + "/sitemap.xml", 256 * 1024),
   ]);
+  const robotsState = robotsAvailability(robotsRes);
   checks.push(
     mk(
       "robots.txt reachable",
-      robotsRes && robotsRes.status === 200 ? "pass" : "fail",
-      robotsRes && robotsRes.status === 200 ? `${origin}/robots.txt returns 200.` : `${origin}/robots.txt could not be fetched (status ${robotsRes?.status ?? "error"}).`,
+      robotsState === "found" ? "pass" : robotsState === "absent" ? "warn" : "fail",
+      robotsState === "found"
+        ? `${origin}/robots.txt returns 200.`
+        : robotsState === "absent"
+          ? `${origin}/robots.txt returns ${robotsRes?.status} — no robots.txt, so everything may be crawled (RFC 9309).`
+          : `${origin}/robots.txt could not be read (${robotsRes ? `HTTP ${robotsRes.status}` : "no response"}) — crawlers treat that as disallowing the whole site.`,
     ),
   );
   checks.push(
@@ -1051,6 +1205,19 @@ function getPath(obj: unknown, path: string): unknown {
   return cur;
 }
 
+/**
+ * Whether a required schema field carries no value: absent, null, false, a
+ * blank string, or an empty array or object. Only undefined and "" used to
+ * count, so `"headline": null` or `"offers": []` passed (#230).
+ */
+function isMissingSchemaValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return true;
+  if (typeof value === "string") return value.trim() === "";
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value as object).length === 0;
+  return false;
+}
+
 interface TypedSchemaNode {
   type: string;
   node: Record<string, unknown>;
@@ -1067,16 +1234,19 @@ function isJsonLdScript(attrs: string): boolean {
 }
 
 /**
- * Remove HTML comments and `<template>` contents, keeping every `<script>`
- * element. Structured data inside a comment or an inert template never
- * reaches a crawler, but JSON-LD itself lives in `<script>`, which
- * stripNonRenderedBlocks also removes (#202). Scripts are matched in the
- * same pass, so a `<!--` inside a script's text is not taken for a comment,
- * while a script inside a comment or a template goes with it.
+ * Remove HTML comments and `<template>`, `<noscript>` and `<svg>` contents,
+ * keeping every other `<script>` element. Structured data inside a comment or
+ * an inert template never reaches a crawler (#202); a crawler that runs
+ * scripts reads `<noscript>` as plain text, and a `<script>` inside inline SVG
+ * is an SVG script, not JSON-LD, so stripNonRenderedBlocks drops both for
+ * every other check (#233). JSON-LD itself lives in `<script>`, which
+ * stripNonRenderedBlocks also removes, hence this separate pass. Scripts are
+ * matched in the same pass, so a `<!--` inside a script's text is not taken
+ * for a comment, while a script inside one of those blocks goes with it.
  */
 function stripInertMarkup(html: string): string {
   return html.replace(
-    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<template\b[^>]*>[\s\S]*?<\/template\s*>/gi,
+    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<(template|noscript|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
     (block) => (/^<script/i.test(block) ? block : " "),
   );
 }
@@ -1097,6 +1267,17 @@ function readJsonLd(html: string) {
   return { blockCount, parsed, invalid };
 }
 
+/**
+ * A JSON-LD `@type` as its bare schema.org name. Types may be written in full,
+ * as `https://schema.org/Product`, `http://www.schema.org/Product` or the
+ * compact `schema:Product`; REQUIRED_FIELDS, the offer-price check and the
+ * local and competitor checks all key on `Product`, so a full IRI got none of
+ * them (#229). Types from any other vocabulary are kept as written.
+ */
+function schemaTypeName(type: string): string {
+  return type.trim().replace(/^(?:https?:\/\/(?:www\.)?schema\.org\/|schema:)/i, "");
+}
+
 function collectSchemaNodes(parsed: unknown[]): TypedSchemaNode[] {
   const typedNodes: TypedSchemaNode[] = [];
   const pending = parsed.slice().reverse();
@@ -1107,10 +1288,10 @@ function collectSchemaNodes(parsed: unknown[]): TypedSchemaNode[] {
       const rec = node as Record<string, unknown>;
       const types = rec["@type"];
       if (typeof types === "string") {
-        typedNodes.push({ type: types, node: rec });
+        typedNodes.push({ type: schemaTypeName(types), node: rec });
       } else if (Array.isArray(types)) {
         for (const type of types) {
-          if (typeof type === "string") typedNodes.push({ type, node: rec });
+          if (typeof type === "string") typedNodes.push({ type: schemaTypeName(type), node: rec });
         }
       }
     }
@@ -1170,14 +1351,14 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
     const req = REQUIRED_FIELDS[type];
     if (!req || checkedTypes.has(type)) continue;
     checkedTypes.add(type);
-    const missing = req.filter((f) => getPath(node, f) === undefined || getPath(node, f) === "");
+    const missing = req.filter((f) => isMissingSchemaValue(getPath(node, f)));
     checks.push(
       mk(
         `${type} required fields`,
         missing.length === 0 ? "pass" : "warn",
         missing.length === 0
           ? `${type} includes its required field${req.length === 1 ? "" : "s"} (${req.join(", ")}).`
-          : `${type} is missing recommended required field(s): ${missing.join(", ")}.`,
+          : `${type} is missing or leaves empty recommended required field(s): ${missing.join(", ")}.`,
       ),
     );
   }
@@ -1194,16 +1375,25 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
     if (type === "Product") {
       depthChecked.add(type);
       const offer = firstOf(node["offers"]);
+      const has = (v: unknown) => v !== undefined && v !== null && v !== "";
       const price = offer ? getPath(offer, "price") : undefined;
+      // An AggregateOffer (marketplaces, price comparison) gives a range as
+      // lowPrice/highPrice instead of price; Google accepts lowPrice plus
+      // priceCurrency for product rich results (#231).
+      const lowPrice = offer ? getPath(offer, "lowPrice") : undefined;
+      const highPrice = offer ? getPath(offer, "highPrice") : undefined;
       const currency = offer ? getPath(offer, "priceCurrency") : undefined;
+      const priced = (has(price) || has(lowPrice)) && Boolean(currency);
       checks.push(
         mk(
           "Product offer price",
-          price !== undefined && price !== "" && currency ? "pass" : "fail",
+          priced ? "pass" : "fail",
           offer
-            ? price !== undefined && price !== "" && currency
-              ? `Offer carries price (${String(price)}) and currency (${String(currency)}) — eligible for price rich results.`
-              : "Product has offers but the offer lacks price and/or priceCurrency — Google requires both for price rich results, so the listing shows no price."
+            ? priced
+              ? has(price)
+                ? `Offer carries price (${String(price)}) and currency (${String(currency)}) — eligible for price rich results.`
+                : `Offer carries a price range (${String(lowPrice)}${has(highPrice) ? `–${String(highPrice)}` : " and up"}) and currency (${String(currency)}) — eligible for price rich results.`
+              : "Product has offers but the offer lacks price (or lowPrice for an AggregateOffer) and/or priceCurrency — Google requires both for price rich results, so the listing shows no price."
             : "Product declares no offers object — Google cannot show a price for it.",
           2,
         ),
@@ -1315,8 +1505,25 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
   }
   const xml = sitemapRes.body;
   const isIndex = /<(?:[\w.-]+:)?sitemapindex(?:\s|>|\/)/i.test(xml);
+  // The format check used to pass unconditionally, so a host serving its
+  // HTML shell with 200 at /sitemap.xml passed it as "a standard URL
+  // sitemap" (#235). A sitemap is XML with a <urlset> or <sitemapindex>.
+  const isUrlset = /<(?:[\w.-]+:)?urlset(?:\s|>|\/)/i.test(xml);
+  const validFormat = isIndex || isUrlset;
+  const contentType = (sitemapRes.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  const isHtml = /^\s*(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\s+html\b|<html\b)/i.test(xml.replace(/^\uFEFF/, "")) || contentType === "text/html";
   checks.push(
-    mk("Sitemap format", "pass", isIndex ? "This is a sitemap index that points to child sitemaps." : "This is a standard URL sitemap (urlset)."),
+    mk(
+      "Sitemap format",
+      validFormat ? "pass" : "fail",
+      isIndex
+        ? "This is a sitemap index that points to child sitemaps."
+        : isUrlset
+          ? "This is a standard URL sitemap (urlset)."
+          : isHtml
+            ? `${sitemapUrl} answers with an HTML page${contentType ? ` (Content-Type: ${contentType})` : ""}, not sitemap XML — search engines cannot read any URLs from it.`
+            : `${sitemapUrl} has no <urlset> or <sitemapindex> element, so it is not sitemap XML — search engines cannot read any URLs from it.`,
+    ),
   );
   let urls: string[] = [];
   let childCount = 0;
@@ -1374,7 +1581,9 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
     url,
     page,
     checks,
-    `Sitemap lists ${urls.length.toLocaleString()} URLs.${okCount < sample.length ? " Some sampled URLs are not live — prune them." : " Sampled URLs are all live."}`,
+    !validFormat
+      ? `${sitemapUrl} does not serve sitemap XML${isHtml ? " (it is an HTML page)" : ""} — replace it with a <urlset> or <sitemapindex> file.`
+      : `Sitemap lists ${urls.length.toLocaleString()} URLs.${okCount < sample.length ? " Some sampled URLs are not live — prune them." : " Sampled URLs are all live."}`,
     { items: sampleItems },
   );
 }
@@ -1476,7 +1685,22 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
   };
   add("Title tag", getTitle(html), 2);
   add("Meta description", getMeta(html, "description"), 2);
-  add("Canonical URL", getCanonical(html), 1, "warn");
+  const canonicals = getCanonicals(html);
+  const distinctCanonicals = [...new Set(canonicals)];
+  if (distinctCanonicals.length > 1) {
+    // Conflicting canonicals: search engines may ignore all of them,
+    // so this warns instead of passing on the first tag alone.
+    checks.push(
+      mk(
+        "Canonical URL",
+        "warn",
+        `${canonicals.length} canonical link tags declare ${distinctCanonicals.length} different URLs (${distinctCanonicals.join(", ")}) — keep exactly one.`,
+      ),
+    );
+    items.push({ label: "Canonical URL", value: distinctCanonicals.join(", "), status: "warn" });
+  } else {
+    add("Canonical URL", distinctCanonicals[0] ?? null, 1, "warn");
+  }
   add("Open Graph title", getMeta(html, "og:title", true));
   add("Open Graph description", getMeta(html, "og:description", true));
   add("Open Graph image", getMeta(html, "og:image", true), 1, "warn");
@@ -1484,18 +1708,25 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
   const twitterCard = getMeta(html, "twitter:card");
   add("Twitter card", twitterCard, 1, "warn");
   const robotsMeta = getMeta(html, "robots");
+  const robotsDirectives = robotsMetaDirectives(html);
+  const noindexMetas = robotsDirectives.filter((d) => d.noindex);
   checks.push(
     mk(
       "Robots meta",
-      robotsMeta && /noindex/i.test(robotsMeta) ? "fail" : "pass",
-      robotsMeta ? `Robots meta: “${robotsMeta}”${/noindex/i.test(robotsMeta) ? " — noindex is set!" : ""}` : "Not set — page is indexable by default (good).",
+      noindexMetas.length > 0 ? "fail" : "pass",
+      noindexMetas.length > 0
+        ? noindexMetas.map(noindexDetail).join(" ")
+        : robotsMeta
+          ? `Robots meta: “${robotsMeta}”`
+          : "Not set — page is indexable by default (good).",
     ),
   );
-  items.push({ label: "Robots meta", value: robotsMeta ?? "not set (indexable)", status: robotsMeta && /noindex/i.test(robotsMeta) ? "fail" : "pass" });
+  items.push({ label: "Robots meta", value: robotsMeta ?? "not set (indexable)", status: robotsDirectives.some((d) => d.name === "robots" && d.noindex) ? "fail" : "pass" });
+  for (const d of robotsDirectives) {
+    if (d.name !== "robots") items.push({ label: `${d.name} meta`, value: d.content, status: d.noindex ? "fail" : "pass" });
+  }
   add("Viewport", getMeta(html, "viewport"));
-  const charsetTag = allTags(html, "meta").find((t) => attr(t, "charset") !== null);
-  const charset = charsetTag ? attr(charsetTag, "charset") : getMeta(html, "content-type");
-  add("Charset", charset);
+  add("Charset", declaredCharset(html)?.charset ?? null);
   add("Favicon", getFavicon(html), 1, "warn");
   const langTag = html.match(/<html\b(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
   const lang = langTag ? attr(langTag, "lang") : null;
@@ -1515,21 +1746,47 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
 
 /* ---------------- 6. robots.txt ---------------- */
 
+/**
+ * How a robots.txt fetch answered, per RFC 9309 section 2.3.1: a 2xx is a
+ * file to read, a 4xx (404, 410…) means there is none and every path may
+ * be crawled, and a 5xx or no answer is "unreachable", which crawlers
+ * treat as disallowing the whole site. Every non-200 used to score as a
+ * failure, a missing file the same as a broken server (#225).
+ */
+function robotsAvailability(res: FetchResult | null): "found" | "absent" | "unreachable" {
+  if (!res || res.status >= 500) return "unreachable";
+  if (res.status === 200) return "found";
+  return res.status >= 400 ? "absent" : "unreachable";
+}
+
 async function analyzeRobots(url: string, page: FetchResult): Promise<SeoToolResult> {
   const origin = new URL(page.finalUrl).origin;
   const checks: WCheck[] = [];
   const res = await fetchSafeOrNull(origin + "/robots.txt", 512 * 1024);
-  const exists = !!res && res.status === 200;
+  const availability = robotsAvailability(res);
+  const exists = availability === "found";
   checks.push(
     mk(
       "robots.txt exists",
-      exists ? "pass" : "fail",
-      exists ? `${origin}/robots.txt returns 200.` : `${origin}/robots.txt could not be fetched (status ${res?.status ?? "error"}) — crawlers will assume everything is allowed.`,
+      exists ? "pass" : availability === "absent" ? "warn" : "fail",
+      exists
+        ? `${origin}/robots.txt returns 200.`
+        : availability === "absent"
+          ? `${origin}/robots.txt returns ${res?.status} — there is no robots.txt, so crawlers may crawl everything (RFC 9309). That is valid; add one if you want to declare your sitemap or keep crawlers out of some paths.`
+          : `${origin}/robots.txt could not be read (${res ? `HTTP ${res.status}` : "no response"}) — crawlers treat an unreachable robots.txt as disallowing the whole site until it answers again (RFC 9309).`,
       3,
     ),
   );
   if (!exists || !res) {
-    return finish("robots", url, page, checks, "No robots.txt found. Every crawler — including AI crawlers — is allowed by default.");
+    return finish(
+      "robots",
+      url,
+      page,
+      checks,
+      availability === "absent"
+        ? "No robots.txt found. Every crawler — including AI crawlers — is allowed by default."
+        : "robots.txt could not be read. Until it answers with 200 or 404, crawlers may stop crawling the whole site.",
+    );
   }
   const parsed = parseRobotsFull(res.body);
   checks.push(
@@ -1605,47 +1862,70 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
     fetchSafeOrNull(origin + "/llms.txt", 256 * 1024),
     fetchSafeOrNull(origin + "/robots.txt", 256 * 1024),
   ]);
-  const llmsOk = !!llmsRes && llmsRes.status === 200 && llmsRes.body.trim().length > 0;
+  // An llms.txt is markdown that opens with a "# Title" heading. A host that
+  // answers every path with its HTML shell gives a 200 full of https://
+  // asset URLs, which used to pass both checks (#211). Like BotView, require
+  // the heading and count markdown links, not raw URLs.
+  const llmsBody = llmsRes && llmsRes.status === 200 ? llmsRes.body.replace(/^\uFEFF/, "").trimStart() : "";
+  const llmsServed = llmsBody.length > 0;
+  const llmsOk = llmsServed && /^#[ \t]+\S/.test(llmsBody);
   checks.push(
     mk(
       "llms.txt present",
       llmsOk ? "pass" : "fail",
-      llmsOk ? `${origin}/llms.txt exists (${Math.round(llmsRes.body.length / 1024)} KB) — AI crawlers get a clean map of your key pages.` : `No llms.txt at ${origin}/llms.txt — AI engines have to guess your site structure.`,
+      llmsOk && llmsRes
+        ? `${origin}/llms.txt exists (${Math.round(llmsRes.body.length / 1024)} KB) — AI crawlers get a clean map of your key pages.`
+        : llmsServed
+          ? `${origin}/llms.txt answers HTTP 200 but is not an llms.txt: ${llmsBody.startsWith("<") ? "it is an HTML page" : "it does not open with a markdown “# Title” heading"}. AI engines have to guess your site structure.`
+          : `No llms.txt at ${origin}/llms.txt — AI engines have to guess your site structure.`,
       3,
     ),
   );
-  if (llmsOk && llmsRes) {
-    const links = (llmsRes.body.match(/https?:\/\//g) ?? []).length;
+  if (llmsOk) {
+    const links = (llmsBody.match(/\[[^\]]+\]\(\s*https?:\/\/[^)\s]+[^)]*\)/g) ?? []).length;
     checks.push(
       mk("llms.txt links to key pages", links >= 3 ? "pass" : "warn", `llms.txt contains ${links} link(s); at least 3 key-page links is a good baseline.`),
     );
   }
   const robotsText = robotsRes && robotsRes.status === 200 ? robotsRes.body : null;
   const parsed = robotsText ? parseRobotsFull(robotsText) : null;
+  // Only a 4xx answer (404, 410…) means "no robots.txt, everything allowed".
+  // No response or a 5xx leaves the rules unknown, and RFC 9309 section
+  // 2.3.1.4 has crawlers treat a 5xx robots.txt as a complete disallow, so
+  // neither may pass as "allowed by default" (#210; BotView already fails
+  // a robots.txt fetch that got no response).
+  const robotsUnverified = !parsed && (!robotsRes || robotsRes.status >= 500);
+  const robotsUnverifiedDetail = !robotsRes
+    ? `${origin}/robots.txt did not answer, so whether AI crawlers are allowed could not be verified.`
+    : `${origin}/robots.txt answered HTTP ${robotsRes.status}. Under RFC 9309 crawlers treat a 5xx robots.txt as disallowing the whole site until it recovers, so AI crawlers may be locked out.`;
   const blockedSearch = parsed ? AI_SEARCH_BOTS.filter((b) => robotsBlocks(parsed, b, "/")) : [];
   const blockedTraining = parsed ? AI_TRAINING_BOTS.filter((b) => robotsBlocks(parsed, b, "/")) : [];
   const blockedBots = [...blockedSearch, ...blockedTraining];
   checks.push(
     mk(
       "AI search bots allowed",
-      !parsed ? "pass" : blockedSearch.length === 0 ? "pass" : "fail",
-      !parsed
-        ? "No robots.txt — AI search bots are allowed by default."
-        : blockedSearch.length === 0
-          ? `${AI_SEARCH_BOTS.join(", ")} can all read this site — these are the crawlers that fetch pages to cite in ChatGPT, Claude and Perplexity answers.`
-          : `Blocked AI search crawlers: ${blockedSearch.join(", ")}. These fetch pages to cite in AI answers — blocked engines cannot cite you at all.`,
+      robotsUnverified ? (robotsRes ? "fail" : "warn") : !parsed ? "pass" : blockedSearch.length === 0 ? "pass" : "fail",
+      robotsUnverified
+        ? robotsUnverifiedDetail
+        : !parsed
+          ? "No robots.txt — AI search bots are allowed by default."
+          : blockedSearch.length === 0
+            ? `${AI_SEARCH_BOTS.join(", ")} can all read this site — these are the crawlers that fetch pages to cite in ChatGPT, Claude and Perplexity answers.`
+            : `Blocked AI search crawlers: ${blockedSearch.join(", ")}. These fetch pages to cite in AI answers — blocked engines cannot cite you at all.`,
       3,
     ),
   );
   checks.push(
     mk(
       "AI training bots",
-      !parsed ? "pass" : blockedTraining.length === 0 ? "pass" : "warn",
-      !parsed
-        ? "No robots.txt — AI training crawlers are allowed by default."
-        : blockedTraining.length === 0
-          ? "Training crawlers (GPTBot, ClaudeBot, CCBot…) are allowed — your content may be used to train models."
-          : `Training crawlers blocked: ${blockedTraining.join(", ")}. That is a legitimate rights choice and does NOT affect AI search citations — only the search bots above decide those.`,
+      robotsUnverified ? "warn" : !parsed ? "pass" : blockedTraining.length === 0 ? "pass" : "warn",
+      robotsUnverified
+        ? robotsUnverifiedDetail
+        : !parsed
+          ? "No robots.txt — AI training crawlers are allowed by default."
+          : blockedTraining.length === 0
+            ? "Training crawlers (GPTBot, ClaudeBot, CCBot…) are allowed — your content may be used to train models."
+            : `Training crawlers blocked: ${blockedTraining.join(", ")}. That is a legitimate rights choice and does NOT affect AI search citations — only the search bots above decide those.`,
       1,
     ),
   );
@@ -1686,7 +1966,7 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
     url,
     page,
     checks,
-    llmsOk && blockedBots.length === 0
+    llmsOk && !robotsUnverified && blockedBots.length === 0
       ? "This site is well set up for AI search: llms.txt exists and no major AI crawler is blocked."
       : "AI search readiness has gaps — for the full 25+ check version, run BotView (linked below).",
   );
@@ -1726,20 +2006,38 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
       2,
     ),
   );
+  // Judge lazy loading by position, not by "any image is lazy" (#240): the
+  // first image is the likely hero / LCP element and should load eagerly,
+  // while the images after it are the below-the-fold ones that should be
+  // lazy. A page that lazy-loads its hero used to pass like a tuned one.
   const lazy = images.filter((i) => i.lazy);
+  const heroLazy = images[0].lazy;
+  const lazyBelow = images.slice(1).filter((i) => i.lazy).length;
   checks.push(
     mk(
       "Lazy loading",
-      lazy.length > 0 ? "pass" : "warn",
-      `${lazy.length} of ${images.length} images use loading="lazy". Below-the-fold images should be lazy; the hero image should not.`,
+      heroLazy ? "warn" : images.length === 1 || lazyBelow > 0 ? "pass" : "warn",
+      `${lazy.length} of ${images.length} images use loading="lazy". ${
+        heroLazy
+          ? `The first image (${images[0].src || "no src"}), most likely the hero, is lazy too — lazy-loading the LCP image delays it; load it eagerly, ideally with fetchpriority="high".`
+          : images.length === 1
+            ? "The only image loads eagerly, which is right for a hero."
+            : lazyBelow > 0
+              ? "The first image loads eagerly and images further down are lazy."
+              : "Below-the-fold images should be lazy; the hero image should not."
+      }`,
     ),
   );
-  const modern = images.filter((i) => i.format === "webp" || i.format === "avif");
+  // SVG counts as optimal: a vector file is resolution-independent and
+  // usually smaller than any raster, so converting it to WebP is never the
+  // advice. An icon- or illustration-only page used to fail here (#239).
+  const modern = images.filter((i) => i.format === "webp" || i.format === "avif" || i.format === "svg");
+  const vectors = modern.filter((i) => i.format === "svg").length;
   checks.push(
     mk(
       "Modern formats (WebP/AVIF)",
       modern.length === images.length ? "pass" : modern.length > 0 ? "warn" : "fail",
-      `${modern.length} of ${images.length} images use WebP or AVIF. Legacy JPEG/PNG files are typically 25–50% heavier.`,
+      `${modern.length} of ${images.length} images use WebP or AVIF${vectors > 0 ? ` or are SVG vectors (${vectors})` : ""}. Legacy JPEG/PNG files are typically 25–50% heavier.`,
     ),
   );
   // Fetch the actual files (competitor study, 2026-11-30): the audit
@@ -1816,6 +2114,26 @@ export interface LinkInfo {
   domain: string;
 }
 
+/**
+ * A link's anchor text: its text, or when it has none, the alt text of the
+ * images inside it (what Google reads as an image link's anchor), then its
+ * aria-label, then its title. Only the text used to count, so a labelled
+ * image or icon link was reported as "(no anchor text)" (#244).
+ */
+function linkAnchorText(tag: string, inner: string): string {
+  const text = stripTags(inner);
+  if (text) return text;
+  const alts = (inner.match(/<img\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi) ?? [])
+    .map((img) => (attr(img, "alt") ?? "").trim())
+    .filter(Boolean);
+  if (alts.length > 0) return stripTags(alts.join(" "));
+  for (const name of ["aria-label", "title"]) {
+    const value = stripTags(attr(tag, name) ?? "");
+    if (value) return value;
+  }
+  return "(no anchor text)";
+}
+
 export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   const out: LinkInfo[] = [];
   const origin = new URL(finalUrl).origin;
@@ -1835,7 +2153,7 @@ export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
     if (!/^https?:$/.test(u.protocol)) continue;
     out.push({
       href: u.toString(),
-      anchor: stripTags(m[2]) || "(no anchor text)",
+      anchor: linkAnchorText(tag, m[2]),
       rel: (attr(tag, "rel") ?? "").toLowerCase(),
       internal: u.origin === origin,
       domain: u.hostname.replace(/^www\./, ""),
@@ -1869,9 +2187,29 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
     items.push({ label: "Schema types", value: [...types].join(", ") || "none", status: localTypes.length > 0 ? "pass" : "warn" });
   }
   const text = visibleText(html);
-  const phone = text.match(/(\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/)?.[0];
+  // Tap-to-call links count even when the visible anchor text is just
+  // "Call us", and international (+country code) numbers count alongside
+  // North-American 3-3-4 numbers. A candidate must hold 7–15 digits
+  // (the E.164 range) so short codes and stray "+2026"-style text fail.
+  const telHref = stripNonRenderedBlocks(html).match(/href\s*=\s*(?:"tel:([^"]+)"|'tel:([^']+)'|tel:([^\s>"']+))/i);
+  const telNumber = telHref ? (telHref[1] ?? telHref[2] ?? telHref[3]).split(";")[0].trim() : undefined;
+  const digitCount = (s: string) => s.replace(/\D/g, "").length;
+  const phoneFromTel =
+    telNumber && /^\+?[\d\s.()-]+$/.test(telNumber) && digitCount(telNumber) >= 7 && digitCount(telNumber) <= 15 ? telNumber : undefined;
+  const intlCandidate = text.match(/\+\d{7,15}\b|\+\d{1,3}(?:[\s.-]\(?\d{1,7}\)?){2,5}/)?.[0]?.trim();
+  const phoneFromText =
+    text.match(/(\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/)?.[0] ??
+    (intlCandidate && digitCount(intlCandidate) >= 7 && digitCount(intlCandidate) <= 15 ? intlCandidate : undefined);
+  const phone = phoneFromTel ?? phoneFromText;
   checks.push(
-    mk("Phone number on page", phone ? "pass" : "fail", phone ? `Phone number found in page text: ${phone}.` : "No phone number pattern found in the page text — local customers need a tap-to-call number.", 2),
+    mk(
+      "Phone number on page",
+      phone ? "pass" : "fail",
+      phone
+        ? `Phone number found ${phoneFromTel ? "in a tel: link" : "in page text"}: ${phone}.`
+        : "No phone number or tel: link found on the page — local customers need a tap-to-call number.",
+      2,
+    ),
   );
   if (phone) items.push({ label: "Phone", value: phone, status: "pass" });
   const street = text.match(/\b\d{1,6}\s+[A-Z][A-Za-z0-9.' ]{2,40}?\b(Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Suite|Ste|Highway|Hwy|Court|Ct|Parkway|Pkwy)\b\.?/i)?.[0];
@@ -2124,7 +2462,8 @@ function buildProfile(label: string, page: FetchResult): PageProfile {
 async function analyzeCompetitor(url: string, page: FetchResult, url2: string): Promise<SeoToolResult> {
   const target2 = normalizeUrl(url2);
   if (!target2) {
-    return { tool: "competitor", url, finalUrl: page.finalUrl, fetchedAt: new Date().toISOString(), score: 0, checks: [], summary: "", error: "The competitor URL doesn't look valid. Enter both URLs in full." };
+    const error = urlHasCredentials(url2) ? `Competitor URL: ${CREDENTIALS_ERROR}` : "The competitor URL doesn't look valid. Enter both URLs in full.";
+    return { tool: "competitor", url, finalUrl: page.finalUrl, fetchedAt: new Date().toISOString(), score: 0, checks: [], summary: "", error };
   }
   let page2: FetchResult;
   try {
@@ -2194,9 +2533,33 @@ async function analyzeCompetitor(url: string, page: FetchResult, url2: string): 
 
 /* ---------------- 13. Content brief generator ---------------- */
 
+/**
+ * A case-insensitive pattern for `keyword` as a whole word or phrase: no
+ * letter or digit may touch either end, and its words may be separated by
+ * any run of whitespace. A plain substring test let "cat" match inside
+ * "category", so a page that never uses the keyword got occurrences, a
+ * density and passing placement checks (#248).
+ */
+function keywordPattern(keyword: string): RegExp | null {
+  const words = keyword.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return null;
+  const phrase = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+  return new RegExp(`(?<![\\p{L}\\p{N}])${phrase}(?![\\p{L}\\p{N}])`, "giu");
+}
+
+/** How many times `keyword` appears in `text` as a whole word or phrase. */
+export function countKeyword(text: string, keyword: string): number {
+  const re = keywordPattern(keyword);
+  return re ? (text.match(re)?.length ?? 0) : 0;
+}
+
+/** Whether `text` contains `keyword` as a whole word or phrase. */
+export function hasKeyword(text: string, keyword: string): boolean {
+  return countKeyword(text, keyword) > 0;
+}
+
 async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: string): Promise<SeoToolResult> {
   const keyword = keywordRaw.trim();
-  const kw = keyword.toLowerCase();
   const cap = keyword.charAt(0).toUpperCase() + keyword.slice(1);
   const outline = [
     `${cap}: what it is and why it matters`,
@@ -2226,11 +2589,11 @@ async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: s
     const h2s = tagContents(headingHtml, "h2").map((h) => h.toLowerCase());
     const text = visibleText(html);
     currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
-    const occurrences = kw ? (text.toLowerCase().split(kw).length - 1) : 0;
+    const occurrences = countKeyword(text, keyword);
     const density = currentWords ? ((occurrences / currentWords) * 100).toFixed(2) : "0";
-    checks.push(mk("Keyword in title", title.includes(kw) ? "pass" : "fail", title.includes(kw) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — rewrite it around the keyword.`, 2));
-    checks.push(mk("Keyword in H1", h1s.some((h) => h.includes(kw)) ? "pass" : "fail", h1s.some((h) => h.includes(kw)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
-    checks.push(mk("Keyword in H2s", h2s.some((h) => h.includes(kw)) ? "pass" : "warn", h2s.some((h) => h.includes(kw)) ? "At least one H2 contains the keyword or a close variant." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
+    checks.push(mk("Keyword in title", hasKeyword(title, keyword) ? "pass" : "fail", hasKeyword(title, keyword) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — rewrite it around the keyword.`, 2));
+    checks.push(mk("Keyword in H1", h1s.some((h) => hasKeyword(h, keyword)) ? "pass" : "fail", h1s.some((h) => hasKeyword(h, keyword)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
+    checks.push(mk("Keyword in H2s", h2s.some((h) => hasKeyword(h, keyword)) ? "pass" : "warn", h2s.some((h) => hasKeyword(h, keyword)) ? "At least one H2 contains the keyword or a close variant." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
     checks.push(
       mk("Keyword density", occurrences > 0 && Number(density) <= 2.5 ? "pass" : occurrences === 0 ? "fail" : "warn", `“${keyword}” appears ${occurrences} time(s) in ${currentWords.toLocaleString()} words (${density}% density). 0.5–2% is a natural range; never stuff.`),
     );
@@ -2285,9 +2648,15 @@ const KEYWORD_INTENT_SIGNALS: { intent: KeywordIntent; words: string[] }[] = [
   { intent: "navigational", words: ["login", "sign in", "download", "official", "app"] },
 ];
 
-/** The intent signal words a keyword contains, grouped by category. */
+/**
+ * The intent signal words a keyword contains, grouped by category. The
+ * keyword is split into words on anything that isn't a letter or digit, so
+ * punctuation and hyphens don't hide a signal: "buy shoes?", "(best) tools"
+ * and "plumber near-me" read as "buy", "best" and "near me" (#249).
+ */
 export function keywordIntentSignals(keyword: string): { intent: KeywordIntent; words: string[] }[] {
-  const kw = ` ${keyword.toLowerCase().trim()} `;
+  const tokens = keyword.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const kw = ` ${tokens.join(" ")} `;
   return KEYWORD_INTENT_SIGNALS.map(({ intent, words }) => ({
     intent,
     words: words.filter((w) => kw.includes(` ${w} `)),
@@ -2351,16 +2720,16 @@ async function analyzeKeywordTraffic(keywordRaw: string, page: FetchResult | nul
     const meta = (getMeta(html, "description") ?? "").toLowerCase();
     const text = visibleText(html);
     currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
-    occurrences = kw ? text.toLowerCase().split(kw).length - 1 : 0;
+    occurrences = countKeyword(text, keyword);
     density = currentWords ? ((occurrences / currentWords) * 100).toFixed(2) : "0";
     const first100 = text.split(/\s+/).filter(Boolean).slice(0, 100).join(" ").toLowerCase();
-    checks.push(mk("Keyword in title", title.includes(kw) ? "pass" : "fail", title.includes(kw) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — a page cannot rank for a phrase its title never names.`, 2));
-    checks.push(mk("Keyword in H1", h1s.some((h) => h.includes(kw)) ? "pass" : "fail", h1s.some((h) => h.includes(kw)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
-    checks.push(mk("Keyword in meta description", meta.includes(kw) ? "pass" : "warn", meta.includes(kw) ? "The meta description names the keyword — the snippet reads as relevant to the query." : "The meta description never names the keyword — the snippet will read as off-topic for this query."));
+    checks.push(mk("Keyword in title", hasKeyword(title, keyword) ? "pass" : "fail", hasKeyword(title, keyword) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — a page cannot rank for a phrase its title never names.`, 2));
+    checks.push(mk("Keyword in H1", h1s.some((h) => hasKeyword(h, keyword)) ? "pass" : "fail", h1s.some((h) => hasKeyword(h, keyword)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
+    checks.push(mk("Keyword in meta description", hasKeyword(meta, keyword) ? "pass" : "warn", hasKeyword(meta, keyword) ? "The meta description names the keyword — the snippet reads as relevant to the query." : "The meta description never names the keyword — the snippet will read as off-topic for this query."));
     const slugInUrl = slug !== "" && page.finalUrl.toLowerCase().includes(slug);
     checks.push(mk("Keyword in URL", slugInUrl ? "pass" : "warn", slugInUrl ? `The page URL contains the keyword slug “${slug}”.` : `The page URL does not contain “${slug}” — a keyword-bearing slug is a small, durable ranking signal.`));
-    checks.push(mk("Keyword in H2s", h2s.some((h) => h.includes(kw)) ? "pass" : "warn", h2s.some((h) => h.includes(kw)) ? "At least one H2 contains the keyword." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
-    checks.push(mk("Keyword in first 100 words", first100.includes(kw) ? "pass" : "warn", first100.includes(kw) ? "The keyword appears in the first 100 words — readers and crawlers meet it immediately." : "The keyword never appears in the first 100 words — open with the topic instead of burying it."));
+    checks.push(mk("Keyword in H2s", h2s.some((h) => hasKeyword(h, keyword)) ? "pass" : "warn", h2s.some((h) => hasKeyword(h, keyword)) ? "At least one H2 contains the keyword." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
+    checks.push(mk("Keyword in first 100 words", hasKeyword(first100, keyword) ? "pass" : "warn", hasKeyword(first100, keyword) ? "The keyword appears in the first 100 words — readers and crawlers meet it immediately." : "The keyword never appears in the first 100 words — open with the topic instead of burying it."));
     checks.push(
       mk("Keyword density", occurrences > 0 && Number(density) <= 2.5 ? "pass" : occurrences === 0 ? "fail" : "warn", `“${keyword}” appears ${occurrences} time(s) in ${currentWords.toLocaleString()} words (${density}% density). 0.5–2% is a natural range; never stuff.`),
     );
@@ -2498,8 +2867,10 @@ async function analyzeHeadings(url: string, page: FetchResult): Promise<SeoToolR
 /* ---------------- 15. Readability ---------------- */
 
 export function extractVisibleText(html: string): string {
-  const noBlocks = html.replace(/<(script|style|noscript|template|svg)\b(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1>/gi, " ");
-  return stripTags(noBlocks)
+  // stripNonRenderedBlocks also drops HTML comments, which this used to
+  // keep: draft notes in a comment inflated the word and sentence counts
+  // behind the readability scores (#212).
+  return stripTags(stripNonRenderedBlocks(html))
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
@@ -3208,11 +3579,13 @@ async function analyzeHreflang(url: string, page: FetchResult): Promise<SeoToolR
   const html = page.body;
   const checks: WCheck[] = [];
   const entries: { lang: string; href: string }[] = [];
-  for (const m of html.matchAll(/<link\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi)) {
-    const tag = m[0];
-    if (!/rel\s*=\s*["'][^"']*alternate/i.test(tag)) continue;
-    const lang = tag.match(/hreflang\s*=\s*["']([^"']+)["']/i)?.[1];
-    const href = tag.match(/href\s*=\s*["']([^"']+)["']/i)?.[1];
+  // Rendered link tags only, read with attr(): a raw-HTML regex counted a
+  // commented-out or <template> hreflang set, read data-hreflang/data-href
+  // as hreflang/href, and missed valid unquoted values (#254).
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
+    if (!(attr(tag, "rel") ?? "").toLowerCase().split(/\s+/).includes("alternate")) continue;
+    const lang = (attr(tag, "hreflang") ?? "").trim();
+    const href = (attr(tag, "href") ?? "").trim();
     if (lang && href) entries.push({ lang: lang.toLowerCase(), href });
   }
   // HTTP Link header can carry the same annotations.
@@ -3377,7 +3750,9 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
     const rawUrl = (input.url ?? "").trim();
     if (rawUrl) {
       const target = normalizeUrl(rawUrl);
-      if (!target) return { ...baseResult(tool, rawUrl), error: "That URL doesn't look valid — check it and try again." };
+      if (!target) {
+        return { ...baseResult(tool, withoutCredentials(rawUrl)), error: urlHasCredentials(rawUrl) ? CREDENTIALS_ERROR : "That URL doesn't look valid — check it and try again." };
+      }
       try {
         page = await fetchSafe(target);
       } catch (e) {
@@ -3393,7 +3768,10 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
   const rawUrl = (input.url ?? "").trim();
   const target = normalizeUrl(rawUrl);
   if (!target) {
-    return { ...baseResult(tool, rawUrl), error: "That doesn't look like a valid URL. Try something like https://example.com" };
+    return {
+      ...baseResult(tool, withoutCredentials(rawUrl)),
+      error: urlHasCredentials(rawUrl) ? CREDENTIALS_ERROR : "That doesn't look like a valid URL. Try something like https://example.com",
+    };
   }
   let page: FetchResult;
   try {

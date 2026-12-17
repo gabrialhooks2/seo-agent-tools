@@ -65,7 +65,7 @@ describe("technical analyzer", () => {
     });
     t.after(restore);
     const result = await runSeoCheck("technical", { url: `${ORIGIN}/broken` });
-    assert.equal(result.score, 61);
+    assert.equal(result.score, 64);
     assert.equal(checkStatus(result, "HTTP status"), "fail");
     assert.equal(checkStatus(result, "HTTPS"), "pass");
     assert.equal(checkStatus(result, "Title tag"), "pass");
@@ -74,7 +74,8 @@ describe("technical analyzer", () => {
     assert.equal(checkStatus(result, "H1 heading"), "fail");
     assert.equal(checkStatus(result, "Mobile viewport"), "fail");
     assert.equal(checkStatus(result, "Character encoding"), "warn");
-    assert.equal(checkStatus(result, "robots.txt reachable"), "fail");
+    // The stub answers 404 for robots.txt: no file, everything allowed (#225).
+    assert.equal(checkStatus(result, "robots.txt reachable"), "warn");
     assert.equal(checkStatus(result, "sitemap.xml reachable"), "warn");
     assert.match(result.summary, /technical problems found/);
   });
@@ -148,6 +149,44 @@ describe("technical analyzer", () => {
       /https:\/\/example\.com\/old-page redirects 1 time to https:\/\/example\.com\/new-page/,
     );
   });
+
+  it("skips an empty canonical and uses the valid one after it", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="">\n<link rel="canonical" href="https://example.com/">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "pass");
+    assert.equal(checkStatus(result, "Canonical target valid"), "pass");
+  });
+
+  it("warns when two canonical tags declare different URLs", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="https://example.com/">\n<link rel="canonical" href="https://example.com/other">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "warn");
+    assert.match(
+      result.checks.find((c) => c.label === "Canonical URL")?.detail ?? "",
+      /2 canonical link tags declare 2 different URLs/,
+    );
+  });
+
+  it("does not warn when the same canonical is declared twice", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="https://example.com/">\n<link rel="canonical" href="https://example.com/">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "pass");
+  });
 });
 
 describe("schema analyzer", () => {
@@ -166,6 +205,27 @@ describe("schema analyzer", () => {
       { label: "Article", value: "JSON-LD", status: "pass" },
       { label: "Person", value: "JSON-LD", status: "pass" },
     ]);
+  });
+
+  it("reads an @type written as a schema.org URL as the bare type (#229)", async () => {
+    for (const type of ["https://schema.org/Product", "http://www.schema.org/Product", "schema:Product", "HTTPS://SCHEMA.ORG/Product"]) {
+      const body = `<html><head><title>Product page</title><script type="application/ld+json">{"@context":"https://schema.org","@type":${JSON.stringify(type)},"name":"Kettle"}</script></head><body><h1>Kettle</h1></body></html>`;
+      const result = await runAnalyzer("schema", makeFetchResult(body));
+      assert.match(result.checks.find((c) => c.label === "Schema types found")?.detail ?? "", /Types detected: Product\./, type);
+      assert.equal(checkStatus(result, "Product required fields"), "warn", type);
+      assert.match(result.checks.find((c) => c.label === "Product required fields")?.detail ?? "", /offers/, type);
+      assert.equal(checkStatus(result, "Product offer price"), "fail", type);
+    }
+  });
+
+  it("normalises a schema.org URL inside an @type array and the local check (#229)", async () => {
+    const body = `<html><head><title>Bakery</title><script type="application/ld+json">{"@context":"https://schema.org","@type":["https://schema.org/Bakery","https://schema.org/LocalBusiness"],"name":"Crumbs"}</script></head><body><h1>Crumbs</h1></body></html>`;
+    const schema = await runAnalyzer("schema", makeFetchResult(body));
+    assert.match(schema.checks.find((c) => c.label === "Schema types found")?.detail ?? "", /Types detected: Bakery, LocalBusiness\./);
+    assert.equal(checkStatus(schema, "LocalBusiness required fields"), "pass");
+    const local = await runAnalyzer("local", makeFetchResult(body));
+    assert.equal(checkStatus(local, "LocalBusiness schema"), "pass");
+    assert.doesNotMatch(local.checks.find((c) => c.label === "LocalBusiness schema")?.detail ?? "", /schema\.org/);
   });
 
   it("fails valid-JSON for an unparseable block (score 56)", async (t) => {
@@ -199,6 +259,30 @@ describe("schema analyzer", () => {
     }
   });
 
+  it("treats a null, false, blank or empty required field as missing (#230)", async () => {
+    const cases: [string, string, string][] = [
+      [`{"@type":"Article","headline":null}`, "Article", "headline"],
+      [`{"@type":"Article","headline":"   "}`, "Article", "headline"],
+      [`{"@type":"Organization","name":false}`, "Organization", "name"],
+      [`{"@type":"Product","name":"Kettle","offers":[]}`, "Product", "offers"],
+      [`{"@type":"Product","name":"Kettle","offers":{}}`, "Product", "offers"],
+      [`{"@type":"FAQPage","mainEntity":[]}`, "FAQPage", "mainEntity"],
+    ];
+    for (const [json, type, field] of cases) {
+      const body = `<html><head><title>t</title><script type="application/ld+json">${json}</script></head><body><h1>t</h1></body></html>`;
+      const result = await runAnalyzer("schema", makeFetchResult(body));
+      assert.equal(checkStatus(result, `${type} required fields`), "warn", json);
+      assert.match(result.checks.find((c) => c.label === `${type} required fields`)?.detail ?? "", new RegExp(`: ${field}\\.$`), json);
+    }
+  });
+
+  it("still passes required fields that hold a value, including 0 (#230)", async () => {
+    const body = `<html><head><title>t</title><script type="application/ld+json">[{"@type":"Article","headline":"Hi"},{"@type":"Product","name":0,"offers":{"price":"1","priceCurrency":"USD"}}]</script></head><body><h1>t</h1></body></html>`;
+    const result = await runAnalyzer("schema", makeFetchResult(body));
+    assert.equal(checkStatus(result, "Article required fields"), "pass");
+    assert.equal(checkStatus(result, "Product required fields"), "pass");
+  });
+
   it("ignores non-JSON-LD scripts and still counts invalid JSON in a recognised block", async (t) => {
     const body = `<!doctype html><html><head><title>Schema test page</title></head><body>
 <script type="application/json">{"@type":"Article"}</script>
@@ -212,6 +296,37 @@ describe("schema analyzer", () => {
     assert.equal(present?.status, "pass");
     assert.match(present?.detail ?? "", /^1 JSON-LD block found/);
     assert.equal(checkStatus(result, "JSON-LD is valid JSON"), "fail");
+  });
+
+  describe("Product offer price with an AggregateOffer (#231)", () => {
+    const productWith = (offers: unknown) =>
+      `<html><head><title>t</title><script type="application/ld+json">${JSON.stringify({ "@context": "https://schema.org", "@type": "Product", name: "Kettle", offers })}</script></head><body><h1>t</h1></body></html>`;
+    const priceCheck = async (offers: unknown) =>
+      (await runAnalyzer("schema", makeFetchResult(productWith(offers)))).checks.find((c) => c.label === "Product offer price");
+
+    it("passes lowPrice/highPrice with priceCurrency and cites the range", async () => {
+      const check = await priceCheck({ "@type": "AggregateOffer", lowPrice: "10", highPrice: "20", priceCurrency: "USD" });
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /price range \(10–20\) and currency \(USD\)/);
+    });
+
+    it("passes lowPrice alone with priceCurrency, and numeric prices", async () => {
+      const check = await priceCheck({ "@type": "AggregateOffer", lowPrice: 9.5, priceCurrency: "EUR", offerCount: 4 });
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /price range \(9\.5 and up\)/);
+    });
+
+    it("still fails without priceCurrency or without any price", async () => {
+      assert.equal((await priceCheck({ "@type": "AggregateOffer", lowPrice: "10", highPrice: "20" }))?.status, "fail");
+      assert.equal((await priceCheck({ "@type": "AggregateOffer", highPrice: "20", priceCurrency: "USD" }))?.status, "fail");
+      assert.equal((await priceCheck({ "@type": "AggregateOffer", lowPrice: "", priceCurrency: "USD" }))?.status, "fail");
+    });
+
+    it("keeps the single-price wording for an Offer", async () => {
+      const check = await priceCheck({ "@type": "Offer", price: "15", priceCurrency: "USD" });
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /Offer carries price \(15\) and currency \(USD\)/);
+    });
   });
 
   it("scores 25 with no structured data at all", async (t) => {
@@ -252,13 +367,40 @@ describe("robots analyzer", () => {
     assert.equal(checkStatus(result, "Important paths open"), "warn");
   });
 
-  it("scores 0 with no robots.txt at all", async (t) => {
+  it("warns (score 50) on a 404 robots.txt: no file means everything is allowed (#225)", async (t) => {
     const restore = installFetchStub({ [`${ORIGIN}/`]: { status: 200, body: GOOD_HTML } });
     t.after(restore);
     const result = await runSeoCheck("robots", { url: `${ORIGIN}/` });
-    assert.equal(result.score, 0);
-    assert.equal(checkStatus(result, "robots.txt exists"), "fail");
+    assert.equal(result.score, 50);
+    assert.equal(checkStatus(result, "robots.txt exists"), "warn");
+    assert.match(result.checks[0].detail, /returns 404 — there is no robots\.txt, so crawlers may crawl everything/);
+    assert.match(result.summary, /allowed by default/);
     assert.equal(result.checks.length, 1);
+  });
+
+  it("scores 0 when robots.txt answers 5xx or not at all (#225)", async (t) => {
+    for (const robots of [{ status: 503, body: "busy" }, { status: 500, body: "" }, null]) {
+      const routes: Record<string, StubRoute> = { [`${ORIGIN}/`]: { status: 200, body: GOOD_HTML } };
+      if (robots) routes[`${ORIGIN}/robots.txt`] = robots;
+      const restore = installFetchStub(routes);
+      const stubbed = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (!robots && String(input instanceof Request ? input.url : input) === `${ORIGIN}/robots.txt`) throw new TypeError("fetch failed");
+        return stubbed(input, init);
+      }) as typeof fetch;
+      try {
+        const label = robots ? String(robots.status) : "no answer";
+        const result = await runSeoCheck("robots", { url: `${ORIGIN}/` });
+        assert.equal(result.score, 0, label);
+        assert.equal(checkStatus(result, "robots.txt exists"), "fail", label);
+        assert.match(result.checks[0].detail, robots ? new RegExp(`HTTP ${robots.status}.*disallowing the whole site`) : /no response/, label);
+        assert.match(result.summary, /could not be read/, label);
+        const technical = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+        assert.equal(checkStatus(technical, "robots.txt reachable"), "fail", label);
+      } finally {
+        restore();
+      }
+    }
   });
 });
 
@@ -387,6 +529,53 @@ describe("sitemap analyzer", () => {
   });
 });
 
+describe("charset declarations (#223)", () => {
+  const page = (head: string) => `<html><head><title>T</title>${head}</head><body><h1>Hi</h1></body></html>`;
+  const technical = async (head: string) => {
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page(head) } }));
+    try {
+      return await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    } finally {
+      restore();
+    }
+  };
+  const detailOf = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  it("finds <meta http-equiv=\"Content-Type\"> in both checkers", async () => {
+    const head = `<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">`;
+    const tech = await technical(head);
+    assert.equal(checkStatus(tech, "Character encoding"), "pass");
+    assert.equal(detailOf(tech, "Character encoding"), "Charset declared via http-equiv: UTF-8");
+    const meta = await runAnalyzer("metatags", makeFetchResult(page(head)));
+    assert.equal(checkStatus(meta, "Charset"), "pass");
+    assert.equal(meta.items?.find((i) => i.label === "Charset")?.value, "UTF-8");
+  });
+
+  it("reads the http-equiv form with no space before charset, and never a charset inside another attribute's value", async () => {
+    const tech = await technical(`<meta http-equiv="Content-Type" content="text/html;charset=utf-8">`);
+    assert.equal(detailOf(tech, "Character encoding"), "Charset declared via http-equiv: utf-8");
+    const meta = await runAnalyzer("metatags", makeFetchResult(page(`<meta name="x" content="a charset=bogus">`)));
+    assert.equal(checkStatus(meta, "Charset"), "fail");
+  });
+
+  it("reads a quoted or spaced charset and any http-equiv case", async () => {
+    const meta = await runAnalyzer("metatags", makeFetchResult(page(`<meta HTTP-EQUIV="content-type" content='text/html;charset = "windows-1252"'>`)));
+    assert.equal(meta.items?.find((i) => i.label === "Charset")?.value, "windows-1252");
+  });
+
+  it("does not count a commented-out <meta charset> or an http-equiv without a charset", async () => {
+    for (const head of [`<!-- <meta charset="utf-8"> -->`, `<meta http-equiv="Content-Type" content="text/html">`, `<meta name="content-type" content="x">`]) {
+      assert.equal(checkStatus(await technical(head), "Character encoding"), "warn", head);
+      assert.equal(checkStatus(await runAnalyzer("metatags", makeFetchResult(page(head))), "Charset"), "fail", head);
+    }
+  });
+
+  it("still prefers <meta charset>", async () => {
+    const tech = await technical(`<meta charset="utf-8"><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">`);
+    assert.equal(detailOf(tech, "Character encoding"), "Charset declared: utf-8");
+  });
+});
+
 describe("on-page analyzer", () => {
   it("checks counts and order using only rendered headings", async (t) => {
     const body = `<!-- <h2>Old</h2> --><script>const s = "<h1>Fake</h1>";</script>
@@ -434,6 +623,51 @@ describe("on-page analyzer", () => {
   });
 });
 
+describe("robots meta: none and crawler-specific metas (#228)", () => {
+  const page = (metas: string) => `<html><head><title>T</title>${metas}</head><body><h1>Hi</h1></body></html>`;
+  const detail = (result: { checks: { label: string; detail: string }[] }) => result.checks.find((c) => c.label === "Robots meta")?.detail ?? "";
+  const robotsCheck = async (tool: "technical" | "metatags", metas: string) => {
+    if (tool === "technical") {
+      const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page(metas) } }));
+      try {
+        return await runSeoCheck("technical", { url: `${ORIGIN}/` });
+      } finally {
+        restore();
+      }
+    }
+    return runAnalyzer("metatags", makeFetchResult(page(metas)));
+  };
+
+  for (const tool of ["technical", "metatags"] as const) {
+    it(`${tool}: content="none" blocks indexing`, async () => {
+      const result = await robotsCheck(tool, `<meta name="robots" content="none">`);
+      assert.equal(checkStatus(result, "Robots meta"), "fail");
+      assert.match(detail(result), /Robots meta: “none” \(“none” means noindex, nofollow\) — this page asks search engines NOT to index it\./);
+    });
+
+    it(`${tool}: a googlebot or bingbot noindex blocks indexing, naming the engine`, async () => {
+      const google = await robotsCheck(tool, `<meta name="robots" content="index, follow"><meta name="Googlebot" content="noindex">`);
+      assert.equal(checkStatus(google, "Robots meta"), "fail");
+      assert.match(detail(google), /googlebot meta: “noindex” — this page asks Google NOT to index it\./);
+      const bing = await robotsCheck(tool, `<meta name="bingbot" content="NONE">`);
+      assert.equal(checkStatus(bing, "Robots meta"), "fail");
+      assert.match(detail(bing), /asks Bing NOT to index it/);
+    });
+
+    it(`${tool}: index directives and other crawlers' metas still pass`, async () => {
+      for (const metas of [`<meta name="robots" content="index, follow, max-snippet:-1">`, `<meta name="googlebot" content="nosnippet">`, `<meta name="robots" content="nonetheless">`]) {
+        assert.equal(checkStatus(await robotsCheck(tool, metas), "Robots meta"), "pass", metas);
+      }
+    });
+  }
+
+  it("metatags lists a crawler-specific meta in the table", async () => {
+    const result = await runAnalyzer("metatags", makeFetchResult(page(`<meta name="googlebot" content="noindex">`)));
+    assert.deepEqual(result.items?.find((i) => i.label === "googlebot meta"), { label: "googlebot meta", value: "noindex", status: "fail" });
+    assert.equal(result.items?.find((i) => i.label === "Robots meta")?.status, "pass");
+  });
+});
+
 describe("meta-tags analyzer", () => {
   it("scores 100 when every tag is present", async (t) => {
     const restore = installFetchStub(goodPageRoutes());
@@ -456,10 +690,31 @@ describe("meta-tags analyzer", () => {
     assert.equal(checkStatus(result, "Viewport"), "fail");
     assert.match(result.summary, /core tag\(s\) missing/);
   });
+
+  it("warns on conflicting canonicals and skips an empty first canonical", async (t) => {
+    const conflicting = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="https://example.com/">\n<link rel="canonical" href="https://example.com/other">',
+    );
+    let restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: conflicting } }));
+    t.after(restore);
+    let result = await runSeoCheck("metatags", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "warn");
+    restore();
+
+    const emptyFirst = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="  ">\n<link rel="canonical" href="https://example.com/">',
+    );
+    restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: emptyFirst } }));
+    t.after(restore);
+    result = await runSeoCheck("metatags", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "pass");
+  });
 });
 
 describe("images analyzer", () => {
-  it("scores 79: one missing alt, one without dimensions, half modern, files healthy", async (t) => {
+  it("scores 75: one missing alt, one without dimensions, lazy hero, half modern, files healthy", async (t) => {
     const restore = installFetchStub(
       goodPageRoutes({
         [`${ORIGIN}/`]: { status: 200, body: IMAGES_HTML },
@@ -471,15 +726,48 @@ describe("images analyzer", () => {
     );
     t.after(restore);
     const result = await runSeoCheck("images", { url: `${ORIGIN}/` });
-    assert.equal(result.score, 79);
+    assert.equal(result.score, 75);
     assert.equal(checkStatus(result, "Images found"), "pass");
     assert.equal(checkStatus(result, "Alt text coverage"), "warn");
     assert.equal(checkStatus(result, "Width & height attributes"), "warn");
-    assert.equal(checkStatus(result, "Lazy loading"), "pass");
+    // The fixture's first image ("Hero image") is lazy (#240).
+    assert.equal(checkStatus(result, "Lazy loading"), "warn");
     assert.equal(checkStatus(result, "Modern formats (WebP/AVIF)"), "warn");
     assert.equal(checkStatus(result, "Image files reachable"), "pass");
     assert.equal(checkStatus(result, "Image file weight"), "pass");
     assert.equal(result.items?.length, 4);
+  });
+
+  describe("SVG in the modern-format check (#239)", () => {
+    // The image files themselves 404 from the stub; only the format check matters here.
+    const modernCheck = async (imgs: string) => {
+      const restore = installFetchStub({});
+      try {
+        const result = await runAnalyzer("images", makeFetchResult(`<html><head><title>T</title></head><body><h1>Hi</h1>${imgs}</body></html>`));
+        return result.checks.find((c) => c.label === "Modern formats (WebP/AVIF)");
+      } finally {
+        restore();
+      }
+    };
+    const img = (src: string) => `<img src="${src}" alt="x" width="10" height="10" loading="lazy">`;
+
+    it("passes a page whose images are all SVG", async () => {
+      const check = await modernCheck(["a", "b", "c", "d", "e", "f"].map((n) => img(`/icons/${n}.svg`)).join(""));
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /^6 of 6 images use WebP or AVIF or are SVG vectors \(6\)\./);
+    });
+
+    it("still warns on the legacy rasters next to SVG and WebP", async () => {
+      const check = await modernCheck([img("/logo.svg"), img("/hero.webp"), img("/photo.jpg")].join(""));
+      assert.equal(check?.status, "warn");
+      assert.match(check?.detail ?? "", /^2 of 3 images/);
+    });
+
+    it("keeps the old wording and the fail when there is no SVG", async () => {
+      const check = await modernCheck([img("/a.png"), img("/b.gif")].join(""));
+      assert.equal(check?.status, "fail");
+      assert.match(check?.detail ?? "", /^0 of 2 images use WebP or AVIF\. Legacy/);
+    });
   });
 
   describe("image file weight without Content-Length (#203)", () => {
@@ -554,6 +842,40 @@ const ARRAY_TYPE_HTML = `
   <script type="application/ld+json">{"@type":"Organization",}</script>
 `;
 
+describe("images: lazy loading by position (#240)", () => {
+  const lazyCheck = async (imgs: string[]) => {
+    const restore = installFetchStub({});
+    try {
+      const html = `<html><head><title>T</title></head><body><h1>Hi</h1>${imgs.join("")}</body></html>`;
+      return (await runAnalyzer("images", makeFetchResult(html))).checks.find((c) => c.label === "Lazy loading");
+    } finally {
+      restore();
+    }
+  };
+  const img = (n: number, lazy: boolean) => `<img src="/i${n}.webp" alt="x" width="10" height="10"${lazy ? ' loading="lazy"' : ""}>`;
+
+  it("warns when every image, the hero included, is lazy", async () => {
+    const check = await lazyCheck(Array.from({ length: 10 }, (_, n) => img(n, true)));
+    assert.equal(check?.status, "warn");
+    assert.match(check?.detail ?? "", /^10 of 10 images use loading="lazy"\. The first image \(https:\/\/example\.com\/i0\.webp\), most likely the hero, is lazy too/);
+    assert.match(check?.detail ?? "", /fetchpriority="high"/);
+  });
+
+  it("passes an eager hero with lazy images below it", async () => {
+    const check = await lazyCheck([img(0, false), img(1, true), img(2, true)]);
+    assert.equal(check?.status, "pass");
+    assert.match(check?.detail ?? "", /first image loads eagerly and images further down are lazy/);
+  });
+
+  it("passes a single eager image, and still warns when nothing is lazy", async () => {
+    assert.equal((await lazyCheck([img(0, false)]))?.status, "pass");
+    assert.equal((await lazyCheck([img(0, true)]))?.status, "warn");
+    const none = await lazyCheck([img(0, false), img(1, false), img(2, false)]);
+    assert.equal(none?.status, "warn");
+    assert.match(none?.detail ?? "", /^0 of 3 images use loading="lazy"\. Below-the-fold images should be lazy/);
+  });
+});
+
 describe("local analyzer", () => {
 
   it("finds local schema in an array and ignores malformed JSON-LD", async (t) => {
@@ -584,6 +906,73 @@ describe("local analyzer", () => {
     assert.equal(checkStatus(result, "Phone number on page"), "fail");
     assert.equal(checkStatus(result, "Address signals"), "fail");
     assert.equal(checkStatus(result, "Opening hours"), "fail");
+  });
+
+  it("passes the phone check for an international number with a tel: link", async () => {
+    const html = `<html><body><p>Call us on +44 20 7946 0958</p><a href="tel:+442079460958">Call us</a></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "pass");
+    assert.equal(result.items?.find((i) => i.label === "Phone")?.value, "+442079460958");
+  });
+
+  it("passes the phone check when the number exists only as a tel: link", async () => {
+    const html = `<html><body><a href="tel:+92-300-1234567">Call us</a></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "pass");
+    assert.equal(result.items?.find((i) => i.label === "Phone")?.value, "+92-300-1234567");
+  });
+
+  it("passes the phone check for an international number in text alone", async () => {
+    const html = `<html><body><p>Telefon: +49 30 901820</p></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "pass");
+    assert.equal(result.items?.find((i) => i.label === "Phone")?.value, "+49 30 901820");
+  });
+
+  it("still fails the phone check for a too-short tel: link", async () => {
+    const html = `<html><body><a href="tel:12345">Call us</a></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "fail");
+  });
+});
+
+describe("sitemap: format check (#235)", () => {
+  const run = async (route: StubRoute) => {
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/sitemap.xml`]: route }));
+    try {
+      return await runSeoCheck("sitemap", { url: `${ORIGIN}/` });
+    } finally {
+      restore();
+    }
+  };
+  const detail = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  it("fails an HTML soft-404 served with 200 at /sitemap.xml", async () => {
+    const result = await run({ status: 200, body: GOOD_HTML, headers: { "content-type": "text/html; charset=utf-8" } });
+    assert.equal(checkStatus(result, "Sitemap exists"), "pass");
+    assert.equal(checkStatus(result, "Sitemap format"), "fail");
+    assert.match(detail(result, "Sitemap format"), /answers with an HTML page \(Content-Type: text\/html\), not sitemap XML/);
+    assert.match(result.summary, /does not serve sitemap XML \(it is an HTML page\)/);
+  });
+
+  it("recognises HTML by its markup when the content type doesn't say so", async () => {
+    // A stubbed string body is sent as text/plain.
+    const result = await run({ status: 200, body: "\uFEFF<!-- shell --><!DOCTYPE html><html><body><div id=app></div></body></html>" });
+    assert.equal(checkStatus(result, "Sitemap format"), "fail");
+    assert.match(detail(result, "Sitemap format"), /answers with an HTML page \(Content-Type: text\/plain\), not sitemap XML/);
+  });
+
+  it("fails other non-sitemap bodies too", async () => {
+    const result = await run({ status: 200, body: `{"error":"not found"}`, headers: { "content-type": "application/json" } });
+    assert.equal(checkStatus(result, "Sitemap format"), "fail");
+    assert.match(detail(result, "Sitemap format"), /has no <urlset> or <sitemapindex> element/);
+  });
+
+  it("still passes a urlset or a sitemap index, whatever the content type", async () => {
+    for (const body of [SITEMAP_XML, SITEMAP_NS_XML, SITEMAP_INDEX_XML]) {
+      const result = await run({ status: 200, body, headers: { "content-type": "text/html" } });
+      assert.equal(checkStatus(result, "Sitemap format"), "pass");
+    }
   });
 });
 
@@ -626,6 +1015,24 @@ describe("backlinks analyzer", () => {
   });
 });
 
+describe("backlinks: labelled image and icon links have anchor text (#244)", () => {
+  it("passes 'Anchor text quality' when every external link has alt, aria-label or title", async () => {
+    const html = `<html><head><title>T</title></head><body><h1>Hi</h1>
+<a href="https://example.org/a"><img src="a.png" alt="Partner A"></a>
+<a href="https://example.net/b" aria-label="Partner B"><svg><path d="M0 0"/></svg></a>
+<a href="https://example.com.au/c" title="Partner C"><span class="logo"></span></a>
+</body></html>`;
+    const result = await runAnalyzer("backlinks", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Anchor text quality"), "pass");
+  });
+
+  it("still warns on an image link with empty alt and no other label", async () => {
+    const html = `<html><head><title>T</title></head><body><h1>Hi</h1><a href="https://example.org/a"><img src="a.png" alt=""></a></body></html>`;
+    const result = await runAnalyzer("backlinks", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Anchor text quality"), "warn");
+  });
+});
+
 describe("internal analyzer", () => {
   it("scores 100 when internal targets are live and anchors descriptive", async (t) => {
     const extra: Record<string, StubRoute> = {
@@ -660,6 +1067,47 @@ describe("internal analyzer", () => {
   });
 });
 
+describe("ai-readiness: what counts as an llms.txt (#211)", () => {
+  const run = async (llms: StubRoute) => {
+    const routes = goodPageRoutes({ [`${ORIGIN}/robots.txt`]: { status: 200, body: ROBOTS_OPEN_TXT }, [`${ORIGIN}/llms.txt`]: llms });
+    const restore = installFetchStub(routes);
+    try {
+      return await runSeoCheck("ai-readiness", { url: `${ORIGIN}/` });
+    } finally {
+      restore();
+    }
+  };
+  const detail = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  it("fails an HTML shell served with 200, however many URLs it holds", async () => {
+    const shell = `<!doctype html><html><head><link rel="stylesheet" href="https://cdn.example.com/a.css"><script src="https://cdn.example.com/b.js"></script><script src="https://cdn.example.com/c.js"></script></head><body><div id="root"></div></body></html>`;
+    const result = await run({ status: 200, body: shell });
+    assert.equal(checkStatus(result, "llms.txt present"), "fail");
+    assert.match(detail(result, "llms.txt present"), /answers HTTP 200 but is not an llms\.txt: it is an HTML page/);
+    assert.equal(checkStatus(result, "llms.txt links to key pages"), undefined);
+    assert.doesNotMatch(result.summary, /well set up/);
+  });
+
+  it("fails plain text with no markdown heading", async () => {
+    const result = await run({ status: 200, body: "User-agent: *\nhttps://example.com/a https://example.com/b https://example.com/c\n" });
+    assert.equal(checkStatus(result, "llms.txt present"), "fail");
+    assert.match(detail(result, "llms.txt present"), /does not open with a markdown “# Title” heading/);
+  });
+
+  it("counts markdown links, not bare URLs", async () => {
+    const result = await run({ status: 200, body: "# Site\n\nSee https://example.com/a, https://example.com/b and https://example.com/c.\n\n- [Guide](https://example.com/guide)\n" });
+    assert.equal(checkStatus(result, "llms.txt present"), "pass");
+    assert.equal(checkStatus(result, "llms.txt links to key pages"), "warn");
+    assert.match(detail(result, "llms.txt links to key pages"), /contains 1 link\(s\)/);
+  });
+
+  it("accepts a BOM and leading blank lines before the heading", async () => {
+    const result = await run({ status: 200, body: "\uFEFF\n\n" + LLMS_TXT });
+    assert.equal(checkStatus(result, "llms.txt present"), "pass");
+    assert.equal(checkStatus(result, "llms.txt links to key pages"), "pass");
+  });
+});
+
 describe("ai-readiness analyzer", () => {
   it("scores 100 with llms.txt, open AI crawlers and rich content", async (t) => {
     const restore = installFetchStub(
@@ -686,6 +1134,54 @@ describe("ai-readiness analyzer", () => {
     assert.equal(checkStatus(result, "llms.txt present"), "fail");
     assert.equal(checkStatus(result, "llms.txt links to key pages"), undefined);
     assert.equal(checkStatus(result, "AI search bots allowed"), "pass");
+  });
+});
+
+describe("ai-readiness: robots.txt that cannot be read (#210)", () => {
+  const run = async (robots: StubRoute | "no answer") => {
+    const routes = goodPageRoutes();
+    delete routes[`${ORIGIN}/robots.txt`];
+    if (robots !== "no answer") routes[`${ORIGIN}/robots.txt`] = robots;
+    const restoreStub = installFetchStub(routes);
+    const stubbed = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (robots === "no answer" && url === `${ORIGIN}/robots.txt`) throw new TypeError("fetch failed");
+      return stubbed(input, init);
+    }) as typeof fetch;
+    try {
+      return await runSeoCheck("ai-readiness", { url: `${ORIGIN}/` });
+    } finally {
+      restoreStub();
+    }
+  };
+  const detail = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  for (const status of [500, 503]) {
+    it(`fails "AI search bots allowed" on HTTP ${status}`, async () => {
+      const result = await run({ status, body: "Service Unavailable" });
+      assert.equal(checkStatus(result, "AI search bots allowed"), "fail");
+      assert.match(detail(result, "AI search bots allowed"), new RegExp(`answered HTTP ${status}.*RFC 9309`));
+      assert.equal(checkStatus(result, "AI training bots"), "warn");
+      assert.doesNotMatch(result.summary, /well set up/);
+    });
+  }
+
+  it("warns when robots.txt does not answer at all", async () => {
+    const result = await run("no answer");
+    assert.equal(checkStatus(result, "AI search bots allowed"), "warn");
+    assert.match(detail(result, "AI search bots allowed"), /did not answer.*could not be verified/);
+    assert.equal(checkStatus(result, "AI training bots"), "warn");
+    assert.doesNotMatch(result.summary, /well set up/);
+  });
+
+  it("still passes a 404 or 410 robots.txt as allowed by default", async () => {
+    for (const status of [404, 410]) {
+      const result = await run({ status, body: "Not found" });
+      assert.equal(checkStatus(result, "AI search bots allowed"), "pass", String(status));
+      assert.match(detail(result, "AI search bots allowed"), /No robots\.txt — AI search bots are allowed by default/);
+      assert.equal(checkStatus(result, "AI training bots"), "pass", String(status));
+    }
   });
 });
 
@@ -765,6 +1261,47 @@ describe("brief analyzer", () => {
   });
 });
 
+describe("keyword matching on whole words (#248)", () => {
+  const CATEGORY_HTML = `<!doctype html><html><head><title>Product categories</title>
+<meta name="description" content="Browse every category in the shop."></head>
+<body><h1>All categories</h1><h2>Top category picks</h2>
+<p>Each category groups related products. Categories help you find things fast, and every category page lists its subcategories.</p>
+</body></html>`;
+
+  for (const tool of ["brief", "keyword-traffic"] as const) {
+    it(`${tool}: "cat" does not match inside "category"`, async () => {
+      const page = makeFetchResult(CATEGORY_HTML, { finalUrl: `${ORIGIN}/categories` });
+      const result = await runAnalyzer(tool, page, { keyword: "cat", url: `${ORIGIN}/categories` });
+      assert.equal(checkStatus(result, "Keyword in title"), "fail");
+      assert.equal(checkStatus(result, "Keyword in H1"), "fail");
+      assert.equal(checkStatus(result, "Keyword in H2s"), "warn");
+      assert.equal(checkStatus(result, "Keyword density"), "fail");
+      assert.match(result.checks.find((c) => c.label === "Keyword density")?.detail ?? "", /appears 0 time\(s\)/);
+    });
+  }
+
+  it("keyword-traffic: the meta description and first 100 words need the whole word too", async () => {
+    const page = makeFetchResult(CATEGORY_HTML, { finalUrl: `${ORIGIN}/categories` });
+    const result = await runAnalyzer("keyword-traffic", page, { keyword: "cat", url: `${ORIGIN}/categories` });
+    assert.equal(checkStatus(result, "Keyword in meta description"), "warn");
+    assert.equal(checkStatus(result, "Keyword in first 100 words"), "warn");
+    assert.match(result.items?.find((i) => i.label === "Occurrences on page")?.value ?? "", /^0 in /);
+  });
+
+  it("still counts the keyword next to punctuation, in any case, and a phrase across a line break", async () => {
+    const html = `<html><head><title>Cat food: a guide</title></head><body><h1>Feeding your cat</h1>
+<p>A cat, an adult Cat. Your cat's diet matters. SEO
+audit tips and a seo audit checklist.</p></body></html>`;
+    const page = makeFetchResult(html);
+    const cat = await runAnalyzer("brief", page, { keyword: "cat" });
+    assert.equal(checkStatus(cat, "Keyword in title"), "pass");
+    assert.equal(checkStatus(cat, "Keyword in H1"), "pass");
+    assert.match(cat.checks.find((c) => c.label === "Keyword density")?.detail ?? "", /appears 5 time\(s\)/);
+    const phrase = await runAnalyzer("keyword-traffic", page, { keyword: "seo audit" });
+    assert.match(phrase.items?.find((i) => i.label === "Occurrences on page")?.value ?? "", /^2 in /);
+  });
+});
+
 describe("technical analyzer: non-rendered markup", () => {
   it("does not read the title, meta description or canonical from <template>, <svg> or comments", async (t) => {
     const page =
@@ -828,6 +1365,33 @@ describe("structured data: non-rendered markup", () => {
     }
   });
 
+  it("does not count JSON-LD inside <noscript> or inline <svg> (#233)", async () => {
+    const ld = (type: string) => `<script type="application/ld+json">{"@context":"https://schema.org","@type":"${type}","name":"x"}</script>`;
+    const pages = [
+      `<html><head><title>T</title><noscript>${ld("Organization")}</noscript></head><body><h1>Hi</h1></body></html>`,
+      `<html><head><title>T</title></head><body><h1>Hi</h1><svg viewBox="0 0 1 1"><g>${ld("Organization")}</g></svg></body></html>`,
+      `<html><head><title>T</title></head><body><h1>Hi</h1><NOSCRIPT data-x=">">${ld("Organization")}</NOSCRIPT ></body></html>`,
+    ];
+    for (const body of pages) {
+      const result = await runAnalyzer("schema", makeFetchResult(body));
+      assert.equal(checkStatus(result, "JSON-LD present"), "fail", body);
+      assert.equal(checkStatus(result, "Schema types found"), "warn", body);
+      const local = await runAnalyzer("local", makeFetchResult(body.replace("Organization", "LocalBusiness")));
+      assert.equal(checkStatus(local, "LocalBusiness schema"), "fail", body);
+    }
+  });
+
+  it("still reads JSON-LD next to a <noscript> or an <svg>, and a `</noscript>` in its text (#233)", async () => {
+    const body =
+      `<html><head><title>T</title><noscript><img src="/pixel.gif" alt=""></noscript>` +
+      `<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"<noscript></noscript>"}</script></head>` +
+      `<body><svg><path d="M0 0"/></svg><h1>Hi</h1></body></html>`;
+    const result = await runAnalyzer("schema", makeFetchResult(body));
+    assert.match(result.checks.find((c) => c.label === "JSON-LD present")?.detail ?? "", /^1 JSON-LD block found/);
+    assert.equal(checkStatus(result, "JSON-LD is valid JSON"), "pass");
+    assert.equal(checkStatus(result, "Article required fields"), "pass");
+  });
+
   it("gives the Local SEO and Competitor checks no types from inert JSON-LD", async (t) => {
     const body = GHOST_PAGE.replace('"Product"', '"LocalBusiness"');
     t.after(
@@ -869,6 +1433,28 @@ ${codes.map((c) => `<link rel="alternate" hreflang="${c}" href="https://example.
     t.after(restore);
     const result = await runSeoCheck("hreflang", { url: `${ORIGIN}/` });
     assert.equal(checkStatus(result, "Language codes valid"), "fail");
+  });
+});
+
+describe("metatags: favicon (#222)", () => {
+  const favicon = async (head: string) => {
+    const result = await runAnalyzer("metatags", makeFetchResult(`<html><head><title>T</title>${head}</head><body><h1>Hi</h1></body></html>`));
+    return { status: checkStatus(result, "Favicon"), value: result.items?.find((i) => i.label === "Favicon")?.value };
+  };
+
+  it("does not count a commented-out or <template> icon link", async () => {
+    assert.deepEqual(await favicon(`<!-- <link rel="icon" href="/old.ico"> -->`), { status: "warn", value: "— missing —" });
+    assert.deepEqual(await favicon(`<template><link rel="icon" href="/t.ico"></template>`), { status: "warn", value: "— missing —" });
+  });
+
+  it("does not take mask-icon or apple-touch-icon alone for a favicon", async () => {
+    assert.equal((await favicon(`<link rel="mask-icon" href="/mask.svg" color="#000">`)).status, "warn");
+    assert.equal((await favicon(`<link rel="apple-touch-icon" href="/apple.png">`)).status, "warn");
+  });
+
+  it("finds icon and shortcut icon in any case, after the other icon links, and skips an empty href", async () => {
+    assert.deepEqual(await favicon(`<link rel="apple-touch-icon" href="/apple.png"><link rel="Shortcut Icon" href="/favicon.ico">`), { status: "pass", value: "/favicon.ico" });
+    assert.deepEqual(await favicon(`<link rel="icon" href=""><link rel="icon" type="image/svg+xml" href="/icon.svg">`), { status: "pass", value: "/icon.svg" });
   });
 });
 

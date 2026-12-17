@@ -22,6 +22,8 @@ import {
   extractVisibleText,
   gradeContentSecurityPolicy,
   keywordIntentSignals,
+  countKeyword,
+  hasKeyword,
   readabilityStats,
   SECURITY_HEADER_NAMES,
 } from "./seo-tools";
@@ -64,6 +66,19 @@ describe("extractVisibleText", () => {
 
   it("decodes the common entities", () => {
     assert.equal(extractVisibleText(`<p>Fish &amp; Chips &lt;3</p>`), "Fish & Chips <3");
+  });
+
+  it("drops HTML comments that hold markup, a > or an apostrophe (#212)", () => {
+    assert.equal(extractVisibleText(`<!-- <p>Old intro paragraph. It was long.</p> --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<!-- if a > b, rewrite this. --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<!-- don't ship this draft. Really. --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<p>One</p><!--\n <h2>multi</h2>\n line --><script>var s = "<!--";</script><p>two</p>`), "One two");
+  });
+
+  it("gives readabilityStats only the rendered text (#212)", () => {
+    const stats = readabilityStats(extractVisibleText(`<!-- <p>TODO: rewrite this whole section soon. More draft notes here.</p> --><p>Short text.</p>`));
+    assert.equal(stats.words, 2);
+    assert.equal(stats.sentences, 1);
   });
 });
 
@@ -531,5 +546,39 @@ describe("keywordIntentSignals", () => {
 
   it("returns an empty list when nothing matches", () => {
     assert.deepEqual(keywordIntentSignals("plumber"), []);
+  });
+
+  it("finds signal words next to punctuation and hyphens (#249)", () => {
+    assert.deepEqual(keywordIntentSignals("best seo tools,"), [{ intent: "commercial", words: ["best"] }]);
+    assert.deepEqual(keywordIntentSignals("(best) seo tools"), [{ intent: "commercial", words: ["best"] }]);
+    assert.deepEqual(keywordIntentSignals("buy shoes?"), [{ intent: "transactional", words: ["buy"] }]);
+    assert.deepEqual(keywordIntentSignals("plumber near-me"), [{ intent: "transactional", words: ["near me"] }]);
+    assert.deepEqual(keywordIntentSignals("gmail sign-in"), [{ intent: "navigational", words: ["sign in"] }]);
+    assert.equal(classifyKeywordIntent("buy shoes?"), "transactional");
+  });
+
+  it("still matches whole words only", () => {
+    assert.deepEqual(keywordIntentSignals("bestseller list"), []);
+    assert.deepEqual(keywordIntentSignals("apple"), []);
+  });
+});
+
+describe("countKeyword / hasKeyword (#248)", () => {
+  it("matches the keyword as a whole word, not inside a longer one", () => {
+    assert.equal(countKeyword("category, categories and subcategory", "cat"), 0);
+    assert.equal(hasKeyword("concatenate", "cat"), false);
+    assert.equal(countKeyword("A cat. Two cats? The cat-flap", "cat"), 2);
+  });
+
+  it("matches a phrase across any whitespace and ignores case", () => {
+    assert.equal(countKeyword("SEO  Audit and seo\naudit", "seo audit"), 2);
+    assert.equal(hasKeyword("seo auditing", "seo audit"), false);
+  });
+
+  it("treats regex characters in the keyword literally and works outside ASCII", () => {
+    assert.equal(countKeyword("Learn c++ and C++20, not c", "c++"), 1);
+    assert.equal(countKeyword("node.js or nodexjs", "node.js"), 1);
+    assert.equal(countKeyword("Café menu; cafés", "café"), 1);
+    assert.equal(countKeyword("anything", "   "), 0);
   });
 });
