@@ -555,13 +555,16 @@ def parse_sitemap(text):
     # extensions nest <image:loc>/<video:loc> media URLs inside each
     # <url>, and counting those inflated the URL count and sampled
     # media files as if they were pages.
-    sitemap_prefixes = set()
+    declared_prefixes = {}
     for prefix, dq, sq in re.findall(
             r'xmlns:([\w.-]+)\s*=\s*(?:"([^"]*)"|' + "'([^']*)')", text):
-        uri = (dq or sq).rstrip("/")
-        if uri in ("http://www.sitemaps.org/schemas/sitemap/0.9",
-                   "https://www.sitemaps.org/schemas/sitemap/0.9"):
-            sitemap_prefixes.add(prefix)
+        declared_prefixes[prefix] = (dq or sq).rstrip("/")
+    # Known sitemap-extension prefixes are never page URLs, even when
+    # a sloppy sitemap uses them without declaring the namespace; an
+    # undeclared non-extension prefix (<sm:loc> with no xmlns:sm) is
+    # still read leniently, as before.
+    extension_prefixes = {"image", "video", "news", "xhtml", "mobile",
+                          "pagemap"}
     locs = []
     for open_prefix, cdata, plain, close_prefix in re.findall(
             r"<(?:([\w.-]+):)?loc(?:\s[^>]*)?>"
@@ -569,8 +572,14 @@ def parse_sitemap(text):
             r"</(?:([\w.-]+):)?loc>", text, re.DOTALL):
         if open_prefix != close_prefix:
             continue
-        if open_prefix and open_prefix not in sitemap_prefixes:
-            continue
+        if open_prefix:
+            if open_prefix.lower() in extension_prefixes:
+                continue
+            uri = declared_prefixes.get(open_prefix)
+            if uri is not None and uri not in (
+                    "http://www.sitemaps.org/schemas/sitemap/0.9",
+                    "https://www.sitemaps.org/schemas/sitemap/0.9"):
+                continue
         url = cdata.strip() if cdata else html.unescape(plain.strip())
         if url:
             locs.append(url)
