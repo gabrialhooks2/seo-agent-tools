@@ -550,11 +550,27 @@ def parse_sitemap(text):
     # Allow an optional namespace prefix (<sm:loc>) and CDATA-wrapped
     # values; unescape XML entities (&amp; -> &) in plain values.
     # CDATA content is literal, so it is not unescaped.
+    # Only an unprefixed <loc>, or one whose prefix is bound to the
+    # sitemap namespace, is a page/child URL (#234): image/video/news
+    # extensions nest <image:loc>/<video:loc> media URLs inside each
+    # <url>, and counting those inflated the URL count and sampled
+    # media files as if they were pages.
+    sitemap_prefixes = set()
+    for prefix, dq, sq in re.findall(
+            r'xmlns:([\w.-]+)\s*=\s*(?:"([^"]*)"|' + "'([^']*)')", text):
+        uri = (dq or sq).rstrip("/")
+        if uri in ("http://www.sitemaps.org/schemas/sitemap/0.9",
+                   "https://www.sitemaps.org/schemas/sitemap/0.9"):
+            sitemap_prefixes.add(prefix)
     locs = []
-    for cdata, plain in re.findall(
-            r"<(?:[\w.-]+:)?loc(?:\s[^>]*)?>"
+    for open_prefix, cdata, plain, close_prefix in re.findall(
+            r"<(?:([\w.-]+):)?loc(?:\s[^>]*)?>"
             r"(?:<!\[CDATA\[(.*?)\]\]>|([^<]+))"
-            r"</(?:[\w.-]+:)?loc>", text, re.DOTALL):
+            r"</(?:([\w.-]+):)?loc>", text, re.DOTALL):
+        if open_prefix != close_prefix:
+            continue
+        if open_prefix and open_prefix not in sitemap_prefixes:
+            continue
         url = cdata.strip() if cdata else html.unescape(plain.strip())
         if url:
             locs.append(url)
