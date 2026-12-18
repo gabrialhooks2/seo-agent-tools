@@ -77,6 +77,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- Internal/external link classification now treats the www and apex
+  forms of a host (and http vs https) as the same site: `countLinks()`
+  and `collectLinks()` compared origins exactly, so a page on
+  example.com linking to www.example.com counted the link as external
+  and listed its own domain as an outgoing domain. Other subdomains
+  and non-default ports are still external (fixes #245) (2026-12-17).
 - The Schema check's BreadcrumbList depth check no longer warns when the final breadcrumb item omits its `item` URL, which Google explicitly allows for the current page (and many CMSs emit). `name` is still required on every entry and `item` on every non-final entry (fixes #232) (2026-12-16).
 - A URL that redirects more than 5 times now reports a clear "Too many redirects" error instead of being analysed as if the 6th redirect response were the page: `fetchSafe()` followed at most 5 hops and then returned that 3xx status and stub body, and since `runSeoCheck()` only errors on status ≥ 400, the analyzers scored the stub (missing title/description) rather than naming the chain. `fetchSafe()` now throws a `SeoFetchError` when the limit is exceeded, which every checker surfaces as its error and the optional robots/sitemap fetches treat as unreadable (fixes #219) (2026-12-17).
 - The Security headers check now grades the `X-Content-Type-Options` and `X-Frame-Options` values instead of substring-matching them: `not-nosniff` / `nosniff-please` passed "MIME sniffing disabled" and `DENYALL` passed clickjacking protection, yet browsers honour only the exact values `nosniff` and `DENY` / `SAMEORIGIN` (the obsolete `ALLOW-FROM` also showed as a passing header in the items table while its detail claimed framing was restricted). Invalid values now warn and say browsers ignore them; the exact values still pass in any case, and CSP `frame-ancestors` still satisfies clickjacking protection (2026-12-17).

@@ -292,6 +292,38 @@ describe("collectLinks", () => {
     assert.equal(links[0].internal, true);
     assert.equal(links[0].rel, "");
   });
+  it("treats www/apex and http/https forms of the site as internal (#245)", () => {
+    const html = `<a href="https://www.example.com/pricing">Pricing</a>
+      <a href="http://example.com/about">About</a>
+      <a href="http://www.example.com./team">Team</a>
+      <a href="/relative">Relative</a>`;
+    const links = collectLinks(html, "https://example.com/");
+    assert.deepEqual(
+      links.map((l) => l.internal),
+      [true, true, true, true],
+    );
+    // And the mirror image: a www page linking to the apex.
+    const fromWww = collectLinks(
+      `<a href="https://example.com/pricing">Pricing</a>`,
+      "https://www.example.com/",
+    );
+    assert.equal(fromWww[0].internal, true);
+  });
+
+  it("still treats other subdomains, ports and domains as external (#245)", () => {
+    const html = `<a href="https://blog.example.com/post">Blog</a>
+      <a href="https://www.blog.example.com/post">Blog www</a>
+      <a href="https://example.com:8443/admin">Admin</a>
+      <a href="https://example.org/">Other</a>
+      <a href="https://notexample.com/">Lookalike</a>
+      <a href="https://example.com.evil.org/">Suffix</a>`;
+    const links = collectLinks(html, "https://example.com/");
+    assert.deepEqual(
+      links.map((l) => l.internal),
+      [false, false, false, false, false, false],
+    );
+  });
+
 });
 
 describe("collectImages — srcset and <picture>", () => {

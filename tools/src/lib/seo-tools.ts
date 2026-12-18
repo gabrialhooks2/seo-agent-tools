@@ -898,17 +898,32 @@ export function collectImages(html: string, base: string): ImgInfo[] {
   return out;
 }
 
+/**
+ * Whether two URLs belong to the same site for internal/external link
+ * classification: the www and apex forms of a host are aliases, and the
+ * scheme does not matter, so a page on https://example.com linking to
+ * https://www.example.com/pricing (or http://example.com/pricing) links
+ * internally (#245). Other subdomains (blog.example.com) and a
+ * non-default port are still a different site. URL parsing has already
+ * lowercased the host and dropped the scheme's default port.
+ */
+function isSameSite(a: URL, b: URL): boolean {
+  const host = (u: URL) => u.hostname.replace(/\.$/, "").replace(/^www\./, "");
+  return host(a) === host(b) && a.port === b.port;
+}
+
 function countLinks(html: string, finalUrl: string): { internal: number; external: number } {
   let internal = 0;
   let external = 0;
-  const origin = new URL(finalUrl).origin;
+  const pageUrl = new URL(finalUrl);
   for (const tag of allTags(stripNonRenderedBlocks(html), "a")) {
     const href = attr(tag, "href");
     if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) continue;
     try {
       const u = new URL(href, finalUrl);
-      if (u.origin === origin) internal++;
-      else if (/^https?:$/.test(u.protocol)) external++;
+      if (!/^https?:$/.test(u.protocol)) continue;
+      if (isSameSite(u, pageUrl)) internal++;
+      else external++;
     } catch {
       // ignore malformed hrefs
     }
@@ -2333,7 +2348,7 @@ function linkAnchorText(tag: string, inner: string): string {
 
 export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   const out: LinkInfo[] = [];
-  const origin = new URL(finalUrl).origin;
+  const pageUrl = new URL(finalUrl);
   const re = /<a(?=[\s/>])((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a>/gi;
   const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
@@ -2352,7 +2367,7 @@ export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
       href: u.toString(),
       anchor: linkAnchorText(tag, m[2]),
       rel: (attr(tag, "rel") ?? "").toLowerCase(),
-      internal: u.origin === origin,
+      internal: isSameSite(u, pageUrl),
       domain: u.hostname.replace(/^www\./, ""),
     });
   }
