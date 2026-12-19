@@ -2478,7 +2478,10 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
     ),
   );
   if (phone) items.push({ label: "Phone", value: phone, status: "pass" });
-  const street = text.match(/\b\d{1,6}\s+[A-Z][A-Za-z0-9.' ]{2,40}?\b(Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Suite|Ste|Highway|Hwy|Court|Ct|Parkway|Pkwy)\b\.?/i)?.[0];
+  // The street name may itself be an ordinal ("350 5th Avenue", "123 42nd
+  // Street"): requiring a letter right after the house number missed every
+  // numbered street, so a full NAP address only warned on the ZIP alone.
+  const street = text.match(/\b\d{1,6}\s+(?:\d{1,3}(?:st|nd|rd|th)\s+|[A-Z][A-Za-z0-9.' ]{2,40}?\b)(Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Suite|Ste|Highway|Hwy|Court|Ct|Parkway|Pkwy)\b\.?/i)?.[0];
   const zip = text.match(/\b\d{5}(-\d{4})?\b/)?.[0];
   checks.push(
     mk(
