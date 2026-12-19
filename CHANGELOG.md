@@ -77,6 +77,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- The Local SEO check now reads `openingHours` / `openingHoursSpecification`
+  and `aggregateRating` from the parsed JSON-LD instead of regexing the raw
+  HTML for the property name: a mention inside an HTML comment, a script
+  string, or a JSON-LD block that failed to parse passed the opening-hours
+  and review/rating checks though no crawler would credit it. Nested nodes
+  (`@graph`, arrays) and full schema.org IRI keys count, and an empty value
+  does not (fixes #243) (2026-12-17).
 - The Local SEO check's "Address signals" now recognises a numbered
   street: the street pattern required a letter right after the house
   number, so "350 5th Avenue, New York, NY 10118" and "123 42nd Street"
