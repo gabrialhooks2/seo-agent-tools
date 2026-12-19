@@ -1040,6 +1040,28 @@ describe("local analyzer", () => {
     const result = await runAnalyzer("local", makeFetchResult(html));
     assert.equal(checkStatus(result, "Phone number on page"), "fail");
   });
+
+  it("passes the address check for a numbered street", async () => {
+    // The street-name pattern required a letter right after the house
+    // number, so "350 5th Avenue" / "123 42nd Street" never matched and a
+    // full NAP address only warned on the ZIP alone.
+    for (const [address, zip] of [
+      ["350 5th Avenue", "10118"],
+      ["123 42nd Street", "10036"],
+      ["1600 1st St.", "62701"],
+    ]) {
+      const html = `<html><body><p>Visit us at ${address}, New York, NY ${zip}.</p></body></html>`;
+      const result = await runAnalyzer("local", makeFetchResult(html));
+      assert.equal(checkStatus(result, "Address signals"), "pass", address);
+      assert.equal(result.items?.find((i) => i.label === "Address")?.value, `${address}, ${zip}`);
+    }
+    // An ordinal with no house number / street suffix is not an address.
+    const noAddress = await runAnalyzer(
+      "local",
+      makeFetchResult(`<html><body><p>Our 5th Avenue store opened in 2026; we finished 3rd.</p></body></html>`),
+    );
+    assert.equal(checkStatus(noAddress, "Address signals"), "fail");
+  });
 });
 
 describe("sitemap: format check (#235)", () => {

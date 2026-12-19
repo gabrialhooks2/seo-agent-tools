@@ -77,6 +77,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- The Local SEO check's "Address signals" now recognises a numbered
+  street: the street pattern required a letter right after the house
+  number, so "350 5th Avenue, New York, NY 10118" and "123 42nd Street"
+  never matched and a full NAP address only warned on the ZIP alone
+  (named streets such as "123 Main Street" and "123 West 42nd Street"
+  already passed). An ordinal street name (`5th`, `42nd`, `1st`) followed
+  by a street suffix now counts; an ordinal with no house number or
+  suffix still does not (2026-12-18).
 - Internal/external link classification now treats the www and apex
   forms of a host (and http vs https) as the same site: `countLinks()`
   and `collectLinks()` compared origins exactly, so a page on
