@@ -77,6 +77,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- The Heading Structure check now reads image alt text and `aria-label`s
+  as heading text: `collectHeadings()` kept only text nodes, so a logo H1
+  (`<h1><img alt="Acme Widgets"></h1>`) and an aria-labelled heading were
+  reported as empty and failed "No empty headings", though crawlers and
+  assistive technology read the alt/label as the heading. Alt text now
+  counts in place alongside any text, an `aria-label` names the heading
+  outright, and a decorative `alt=""` still counts as empty (2026-12-19).
 - The Local SEO check now reads `openingHours` / `openingHoursSpecification`
   and `aggregateRating` from the parsed JSON-LD instead of regexing the raw
   HTML for the property name: a mention inside an HTML comment, a script
