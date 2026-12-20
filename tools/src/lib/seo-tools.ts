@@ -3131,13 +3131,33 @@ function stripNonRenderedBlocks(html: string): string {
   return html.replace(/<!--[\s\S]*?-->|<(script|style|noscript|template|svg)(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, " ");
 }
 
+/**
+ * A heading's text as a crawler or assistive technology reads it: an
+ * `aria-label` names the heading outright, and an image inside it
+ * contributes its alt text in place (a logo H1, `<h1><img alt="Acme"></h1>`).
+ * Only the text nodes used to count, so such headings were reported as
+ * empty. A decorative `alt=""` still contributes nothing.
+ */
+function headingText(tag: string, inner: string): string {
+  const label = stripTags(attr(tag, "aria-label") ?? "");
+  if (label) return label;
+  const withAlts = inner.replace(
+    /<img(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>/gi,
+    (img) =>
+      // attr() already entity-decodes the alt; re-escape it so the
+      // stripTags() decode below restores it instead of decoding twice.
+      ` ${(attr(img, "alt") ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")} `,
+  );
+  return stripTags(withAlts);
+}
+
 export function collectHeadings(html: string): HeadingInfo[] {
   const headingHtml = stripNonRenderedBlocks(html);
   const out: HeadingInfo[] = [];
-  const re = /<h([1-6])(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1>/gi;
+  const re = /<h([1-6])(?=[\s/>])((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/h\1>/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(headingHtml))) {
-    out.push({ level: Number(m[1]), text: stripTags(m[2]).replace(/\s+/g, " ").trim() });
+    out.push({ level: Number(m[1]), text: headingText(`<h${m[1]}${m[2]}>`, m[3]) });
   }
   return out;
 }

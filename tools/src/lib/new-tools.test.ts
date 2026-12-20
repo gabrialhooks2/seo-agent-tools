@@ -48,6 +48,19 @@ describe("collectHeadings", () => {
     ]);
   });
 
+  it("reads image alt text and aria-labels as heading text", () => {
+    const html = `<h1><img src="logo.png" alt="Acme Widgets"></h1>
+      <h2 aria-label="Pricing plans"><svg viewBox="0 0 1 1"></svg></h2>
+      <h2><img src="badge.png" alt="New"> arrivals</h2>
+      <h2 aria-label="  "><img src="divider.png" alt=""></h2>`;
+    assert.deepEqual(collectHeadings(html), [
+      { level: 1, text: "Acme Widgets" },
+      { level: 2, text: "Pricing plans" },
+      { level: 2, text: "New arrivals" },
+      { level: 2, text: "" },
+    ]);
+  });
+
   it("ignores headings in comments and non-rendered blocks", () => {
     const html = `<script>var s = "<h1>fake</h1>";</script>
       <!-- <h1>commented out</h1> -->
