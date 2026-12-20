@@ -427,6 +427,29 @@ function sniffDeclaredCharset(bytes: Uint8Array): string | null {
   return null;
 }
 
+// Labels the WHATWG encoding standard resolves to windows-1252. Node 20's
+// TextDecoder decodes these as ISO-8859-1 instead, leaving bytes 0x80-0x9F
+// as C1 control characters where browsers (and Node 22+) produce the
+// windows-1252 punctuation below; remapping those controls after decoding
+// makes the result the same on every runtime. Bytes undefined in
+// windows-1252 (0x81, 0x8D, 0x8F, 0x90, 0x9D) keep their control character,
+// as the standard's index prescribes.
+const WINDOWS_1252_LABELS = new Set([
+  "ansi_x3.4-1968", "ascii", "cp1252", "csisolatin1", "ibm819",
+  "iso-8859-1", "iso-ir-100", "iso8859-1", "iso88591", "l1", "latin1",
+  "us-ascii", "windows-1252", "x-cp1252",
+]);
+const WINDOWS_1252_C1 =
+  "\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f" +
+  "\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178";
+
+function decodeWithLabel(bytes: Uint8Array, label: string): string {
+  const text = new TextDecoder(label).decode(bytes);
+  if (!WINDOWS_1252_LABELS.has(label.trim().toLowerCase())) return text;
+  return text.replace(/[\u0080-\u009f]/g, (c) => WINDOWS_1252_C1[c.charCodeAt(0) - 0x80]);
+}
+
+
 /**
  * Decode a fetched body with its declared charset instead of assuming
  * UTF-8 (#216): a byte-order mark wins first, then the Content-Type
@@ -458,7 +481,7 @@ export function decodeBodyBytes(bytes: Uint8Array, contentType?: string | null):
   for (const label of candidates) {
     if (!label) continue;
     try {
-      return new TextDecoder(label).decode(bytes);
+      return decodeWithLabel(bytes, label);
     } catch {
       // Unknown encoding label: try the next source, then UTF-8.
     }
