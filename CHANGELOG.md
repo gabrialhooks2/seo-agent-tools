@@ -77,6 +77,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- Fetched pages are now decoded with their declared charset instead of
+  always as UTF-8, in both the TypeScript checkers and BotView: a
+  byte-order mark wins first, then the `Content-Type` charset, then a
+  charset sniffed from the markup (`<meta charset>`, the http-equiv
+  form, or an XML declaration), then UTF-8. A page served as
+  windows-1252 or Shift_JIS was previously read as UTF-8, so its title,
+  meta description and visible text came back as replacement characters
+  and the checks scored the mojibake. Unknown encoding labels are
+  skipped rather than fatal, and browser label mappings apply
+  (iso-8859-1/ascii mean windows-1252, shift_jis means cp932)
+  (fixes #216) (2026-12-17).
 - The Heading Structure check now reads image alt text and `aria-label`s
   as heading text: `collectHeadings()` kept only text nodes, so a logo H1
   (`<h1><img alt="Acme Widgets"></h1>`) and an aria-labelled heading were
