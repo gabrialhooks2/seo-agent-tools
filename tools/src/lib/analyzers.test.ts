@@ -945,6 +945,36 @@ describe("images analyzer", () => {
     });
   });
 
+  it("audits the data-src file behind a lazy-load placeholder, not the placeholder (#238)", async (t) => {
+    const restore = installFetchStub(
+      goodPageRoutes({
+        [`${ORIGIN}/`]: {
+          status: 200,
+          body:
+            `<!doctype html><html><head><title>Hero</title></head><body><h1>Hero</h1>` +
+            `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" ` +
+            `data-src="/hero-2mb.jpg" alt="Hero" width="1200" height="630"></body></html>`,
+        },
+        [`${ORIGIN}/hero-2mb.jpg`]: {
+          status: 200,
+          body: "x",
+          headers: { "content-length": "2097152", "content-type": "image/jpeg" },
+        },
+      }),
+    );
+    t.after(restore);
+    const result = await runSeoCheck("images", { url: `${ORIGIN}/` });
+    // The 2 MB JPEG is sampled and judged, not the tiny GIF placeholder.
+    assert.equal(checkStatus(result, "Image files reachable"), "pass");
+    assert.equal(checkStatus(result, "Image file weight"), "fail");
+    assert.equal(checkStatus(result, "Modern formats (WebP/AVIF)"), "fail");
+    assert.equal(checkStatus(result, "Lazy loading"), "warn");
+    const lazy = result.checks.find((c) => c.label === "Lazy loading");
+    assert.match(lazy?.detail ?? "", /placeholder src with the real URL in data-src \(lazy-load pattern\)/);
+    assert.equal(result.items?.[0].label, `${ORIGIN}/hero-2mb.jpg`);
+    assert.match(result.items?.[0].value ?? "", /placeholder src \(data-src audited\)/);
+  });
+
   describe("image responses that are not images (#241)", () => {
     const page =
       `<!doctype html><html><head><title>Soft 404</title></head><body><h1>Soft 404</h1>` +
