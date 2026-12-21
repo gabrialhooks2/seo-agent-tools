@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- The SSRF guard's `isPrivateIp()` now also blocks special-use IPv6 ranges that could previously pass as public targets: deprecated site-local `fec0::/10`, Teredo `2001::/32` and 6to4 `2002::/16` (both embed an IPv4 address), benchmarking `2001:2::/48` and discard-only `100::/64` (#306, fixes #220) (2026-12-17).
 - Fetched pages are now decoded with their declared charset instead of
   always as UTF-8, in both the TypeScript checkers and BotView: a
   byte-order mark wins first, then the `Content-Type` charset, then a
